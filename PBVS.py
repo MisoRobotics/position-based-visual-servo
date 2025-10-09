@@ -39,28 +39,61 @@ def main():
 	aruco_detector = aruco.ArucoDetector(ARUCO_DICT, aruco_params)
 
 	# Define camera to use and set resolution and frame rate
-	# Try RGB camera indices (video4 has YUYV format, video2 has UYVY format)
-	# Avoid video0 which is the depth camera (Z16 format)
-	rgb_camera_indices = [4, 2, 1, 3, 5]  # Prioritize video4 (YUYV) and video2 (UYVY)
-	cap = None
+	# Scan for available cameras and let user select
+	print("[INFO]: Scanning for available cameras...")
+	available_cameras = []
 	
-	for camera_index in rgb_camera_indices:
-		cap = cv2.VideoCapture(camera_index)
-		if cap.isOpened():
-			# Test if we can read a frame
-			ret, test_frame = cap.read()
+	# Test camera indices 0-15 to find working cameras
+	for i in range(16):
+		test_cap = cv2.VideoCapture(i)
+		if test_cap.isOpened():
+			ret, test_frame = test_cap.read()
 			if ret and test_frame is not None:
-				print(f"[INFO]: Successfully opened RGB camera at index {camera_index}")
+				# Get camera info if possible
+				width = int(test_cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+				height = int(test_cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+				fps = int(test_cap.get(cv2.CAP_PROP_FPS))
+				available_cameras.append({
+					'index': i,
+					'device': f'/dev/video{i}',
+					'resolution': f'{width}x{height}',
+					'fps': fps
+				})
+				print(f"[INFO]: Found working camera at /dev/video{i} ({width}x{height} @ {fps}fps)")
+			test_cap.release()
+	
+	if not available_cameras:
+		print("[ERROR]: No working cameras found!")
+		return
+	
+	# Display available cameras and let user choose
+	print("\n[CAMERA SELECTION]")
+	print("Available cameras:")
+	for i, cam in enumerate(available_cameras):
+		print(f"  {i+1}. {cam['device']} - {cam['resolution']} @ {cam['fps']}fps")
+	
+	while True:
+		try:
+			choice = input(f"\nSelect camera (1-{len(available_cameras)}) or 'q' to quit: ").strip()
+			if choice.lower() == 'q':
+				print("Exiting...")
+				return
+			
+			choice_idx = int(choice) - 1
+			if 0 <= choice_idx < len(available_cameras):
+				selected_camera = available_cameras[choice_idx]
+				camera_index = selected_camera['index']
+				print(f"[INFO]: Selected camera {selected_camera['device']}")
 				break
 			else:
-				print(f"[INFO]: Camera {camera_index} opened but cannot read frames")
-				cap.release()
-				cap = None
-		else:
-			print(f"[INFO]: Could not open camera at index {camera_index}")
+				print(f"[ERROR]: Please enter a number between 1 and {len(available_cameras)}")
+		except ValueError:
+			print("[ERROR]: Please enter a valid number or 'q' to quit")
 	
-	if cap is None or not cap.isOpened():
-		print("[ERROR]: Could not open any RGB camera device")
+	# Open the selected camera
+	cap = cv2.VideoCapture(camera_index)
+	if not cap.isOpened():
+		print(f"[ERROR]: Could not open selected camera {selected_camera['device']}")
 		return
 	
 	# Set video format - try YUYV first, then MJPG as fallback
