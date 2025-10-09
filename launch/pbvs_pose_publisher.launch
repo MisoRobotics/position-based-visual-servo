@@ -1,0 +1,22 @@
+<launch>
+    <!-- PBVS Pose Publisher Node -->
+    <node name="pbvs_pose_publisher" 
+          pkg="position_based_visual_servo" 
+          type="pbvs_pose_publisher.py" 
+          output="screen">
+        
+        <!-- Remap topics if needed -->
+        <remap from="/aruco_pose" to="/pbvs/aruco_pose"/>
+        <remap from="/camera_image" to="/pbvs/camera_image"/>
+        
+        <!-- Parameters -->
+        <param name="marker_size" value="21.5"/>
+        <param name="publish_rate" value="30"/>
+        
+    </node>
+    
+    <!-- Optional: Static transform from camera to base_link -->
+    <!-- <node pkg="tf" type="static_transform_publisher" name="camera_tf_broadcaster"
+          args="0 0 0 0 0 0 tool_gripper_tool0 camera_frame 100" /> -->
+          
+</launch>

@@ -1,0 +1,233 @@
+#!/usr/bin/env python3
+
+import rospy
+import tf2_ros
+import tf2_geometry_msgs
+from geometry_msgs.msg import PoseStamped, TransformStamped
+from gazebo_msgs.srv import SpawnModel, DeleteModel
+from std_msgs.msg import String
+import os
+import rospkg
+import subprocess
+import signal
+import sys
+
+# Add the path to miso_behaviors
+sys.path.append('/home/flippy/flippy3_core/src/grillbot/miso_behaviors/src')
+from miso_behaviors.behavior_creator import BehaviorCreator
+from miso_behaviors.behavior_creator_utils import FryerSlot
+
+class BasketSpawner:
+    def __init__(self):
+        rospy.init_node('basket_spawner', anonymous=True)
+        
+        # TF2 buffer and listener for coordinate transformations
+        self.tf_buffer = tf2_ros.Buffer()
+        self.tf_listener = tf2_ros.TransformListener(self.tf_buffer)
+        
+        # Initialize BehaviorCreator to get fryer tool slot poses
+        # Load environment for BehaviorCreator
+        env = BehaviorCreator.load_environment()
+        self.behavior_creator = BehaviorCreator(
+            env=env,
+            preview=False,
+            no_basket=False,
+            plan_only=True,  # We only need poses, not planning/execution
+            use_offsets=True,  # Apply offsets for comparison
+            apply_random_offset=False,
+            obj_timeout=None,
+            ignore_vision=True
+        )
+        
+        # Subscribe to the ArUco pose topic
+        self.pose_sub = rospy.Subscriber('/pbvs/aruco_pose', PoseStamped, self.pose_callback)
+        
+        # Gazebo services
+        rospy.wait_for_service('/gazebo/spawn_sdf_model')
+        rospy.wait_for_service('/gazebo/delete_model')
+        self.spawn_model = rospy.ServiceProxy('/gazebo/spawn_sdf_model', SpawnModel)
+        self.delete_model = rospy.ServiceProxy('/gazebo/delete_model', DeleteModel)
+        
+        # Configuration
+        self.basket_model_name = "aruco_basket"
+        self.basket_spawned = False
+        self.last_pose_time = rospy.Time.now()
+        self.pose_timeout = rospy.Duration(2.0)  # Remove basket if no pose for 2 seconds
+        self.aruco_marker_visible = False  # Track if ArUco marker is currently visible
+        
+        # Pre-calculate all fryer hanger tool slot poses (they don't change during runtime)
+        self.fryer_tool_slot_poses = {}
+        fryer_configs = [
+            (1, FryerSlot.LEFT), (1, FryerSlot.RIGHT),
+            (2, FryerSlot.LEFT), (2, FryerSlot.RIGHT),
+            (3, FryerSlot.LEFT), (3, FryerSlot.RIGHT)
+        ]
+        
+        for fryer_id, slot in fryer_configs:
+            try:
+                pose = self.behavior_creator.get_fryer_hanger_tool_slot(
+                    fryer_id=fryer_id,
+                    slot=slot,
+                    basket=None,
+                    apply_offset=True  # Apply offsets for comparison
+                )
+                self.fryer_tool_slot_poses[(fryer_id, slot)] = pose
+                rospy.loginfo(f"Cached pose for fryer_{fryer_id}_hanger_{slot}_tool_slot")
+            except Exception as e:
+                rospy.logwarn(f"Could not get pose for fryer_{fryer_id}_hanger_{slot}_tool_slot: {e}")
+        
+        rospy.loginfo(f"Cached {len(self.fryer_tool_slot_poses)} fryer tool slot poses")
+        
+        # Load basket model SDF
+        self.basket_sdf = self.load_basket_model()
+        
+        # Timer to check for pose timeout
+        self.timer = rospy.Timer(rospy.Duration(0.5), self.check_pose_timeout)
+        
+        rospy.loginfo("Basket Spawner initialized. Listening for ArUco poses...")
+        
+    def load_basket_model(self):
+        """Load the basket SDF model definition"""
+        # Simple basket model SDF - you can replace this with a more detailed model
+        basket_sdf = """<?xml version="1.0" ?>
+<sdf version="1.4">
+  <model name="basket">
+    <static>true</static>
+    <link name="basket_link">
+      <collision name="basket_collision">
+        <geometry>
+          <box>
+            <size>0.3 0.2 0.15</size>
+          </box>
+        </geometry>
+      </collision>
+      <visual name="basket_visual">
+        <geometry>
+          <box>
+            <size>0.3 0.2 0.15</size>
+          </box>
+        </geometry>
+        <material>
+          <ambient>0.8 0.5 0.2 1</ambient>
+          <diffuse>0.8 0.5 0.2 1</diffuse>
+          <specular>0.1 0.1 0.1 1</specular>
+        </material>
+      </visual>
+      <!-- ArUco marker on top of basket -->
+      <visual name="aruco_marker">
+        <pose>0 0 0.08 0 0 0</pose>
+        <geometry>
+          <box>
+            <size>0.0215 0.0215 0.001</size>
+          </box>
+        </geometry>
+        <material>
+          <ambient>1 1 1 1</ambient>
+          <diffuse>1 1 1 1</diffuse>
+        </material>
+      </visual>
+    </link>
+  </model>
+</sdf>"""
+        return basket_sdf
+    
+    def pose_callback(self, msg):
+        """Callback function for ArUco pose messages"""
+        self.last_pose_time = rospy.Time.now()
+        self.aruco_marker_visible = True  # Mark that ArUco marker is currently visible
+        
+        # Debug: Print the frame_id being published
+        rospy.loginfo_throttle(2.0, f"Received ArUco pose in frame: {msg.header.frame_id}")
+        
+        # Calculate offset between observed and expected marker poses
+        self.calculate_marker_offset(msg)
+    
+    def calculate_marker_offset(self, observed_pose):
+        """Calculate offset between observed marker pose and expected tool slot poses"""
+        # Only calculate offset if ArUco marker is currently visible
+        if not self.aruco_marker_visible:
+            return
+            
+        try:
+            # Transform observed pose to world frame for comparison
+            world_frame = "world"  # or "base_link" depending on your setup
+            
+            if not self.tf_buffer.can_transform(world_frame, observed_pose.header.frame_id, rospy.Time(0), rospy.Duration(1.0)):
+                rospy.logwarn_throttle(5.0, f"Cannot transform observed pose from {observed_pose.header.frame_id} to {world_frame}")
+                return
+            
+            # Transform observed pose to world frame
+            transform_to_world = self.tf_buffer.lookup_transform(world_frame, observed_pose.header.frame_id, rospy.Time(0))
+            observed_pose_world = tf2_geometry_msgs.do_transform_pose(observed_pose, transform_to_world)
+            
+            # Find the closest tool slot frame using pre-calculated poses
+            min_distance = float('inf')
+            closest_slot_info = None
+            
+            for (fryer_id, slot), expected_pose in self.fryer_tool_slot_poses.items():
+                try:
+                    # Calculate distance between observed and expected positions
+                    dx = observed_pose_world.pose.position.x - expected_pose.position.x
+                    dy = observed_pose_world.pose.position.y - expected_pose.position.y
+                    dz = observed_pose_world.pose.position.z - expected_pose.position.z
+                    distance = (dx**2 + dy**2 + dz**2)**0.5
+                    
+                    if distance < min_distance:
+                        min_distance = distance
+                        closest_slot_info = {
+                            'fryer_id': fryer_id,
+                            'slot': slot,
+                            'pose': expected_pose,
+                            'distance': distance
+                        }
+                        
+                except Exception as e:
+                    rospy.logwarn(f"Could not calculate distance for fryer_{fryer_id}_hanger_{slot}_tool_slot: {e}")
+                    continue
+            
+            if closest_slot_info:
+                # Calculate and log the offset
+                expected_pose = closest_slot_info['pose']
+                
+                # Position offset
+                pos_offset_x = observed_pose_world.pose.position.x - expected_pose.position.x
+                pos_offset_y = observed_pose_world.pose.position.y - expected_pose.position.y
+                pos_offset_z = observed_pose_world.pose.position.z - expected_pose.position.z
+                pos_offset_magnitude = (pos_offset_x**2 + pos_offset_y**2 + pos_offset_z**2)**0.5
+                
+                slot_name = f"fryer_{closest_slot_info['fryer_id']}_hanger_{closest_slot_info['slot']}_tool_slot"
+                rospy.loginfo_throttle(2.0, 
+                    f"Basket marker offset from {slot_name}:\n"
+                    f"  Position: ({pos_offset_x:.3f}, {pos_offset_y:.3f}, {pos_offset_z:.3f})m\n"
+                    f"  Distance: {pos_offset_magnitude:.3f}m")
+                
+        except Exception as e:
+            rospy.logwarn(f"Error calculating marker offset: {e}")
+    
+    def check_pose_timeout(self, event):
+        """Check if poses are still being received"""
+        time_since_last_pose = rospy.Time.now() - self.last_pose_time
+        if time_since_last_pose > self.pose_timeout:
+            if self.aruco_marker_visible:
+                rospy.loginfo("ArUco marker no longer visible - stopping offset calculations")
+                self.aruco_marker_visible = False
+            rospy.loginfo_throttle(10.0, "No ArUco marker detected recently")
+    
+    def cleanup(self):
+        """Cleanup on shutdown"""
+        rospy.loginfo("Marker offset analyzer shutting down")
+
+def main():
+    try:
+        basket_spawner = BasketSpawner()
+        rospy.spin()
+    except rospy.ROSInterruptException:
+        rospy.loginfo("Basket Spawner interrupted")
+    except Exception as e:
+        rospy.logerr(f"Error in Basket Spawner: {e}")
+    finally:
+        if 'basket_spawner' in locals():
+            basket_spawner.cleanup()
+
+if __name__ == '__main__':
+    main()

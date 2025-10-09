@@ -21,7 +21,7 @@ parser.add_argument('-sg', '--show_gui', default=True, type=bool,
 	help='Shows the gui to reach the desired pose of the ArUco marker')
 args = parser.parse_args()
 
-MARKER_SIZE = 95 # milimeters
+MARKER_SIZE = 21.5 # milimeters - adjusted for accuracy
 RED = (0, 0, 255)
 GREEN = (0, 255, 0)
 BLUE = (255, 0, 0)
@@ -39,20 +39,35 @@ def main():
 	aruco_detector = aruco.ArucoDetector(ARUCO_DICT, aruco_params)
 
 	# Define camera to use and set resolution and frame rate
-	# Try different camera indices until one works
+	# Try RGB camera indices (video4 has YUYV format, video2 has UYVY format)
+	# Avoid video0 which is the depth camera (Z16 format)
+	rgb_camera_indices = [4, 2, 1, 3, 5]  # Prioritize video4 (YUYV) and video2 (UYVY)
 	cap = None
-	for camera_index in [0, 1, 2]:
+	
+	for camera_index in rgb_camera_indices:
 		cap = cv2.VideoCapture(camera_index)
 		if cap.isOpened():
-			print(f"[INFO]: Successfully opened camera at index {camera_index}")
-			break
-		cap.release()
+			# Test if we can read a frame
+			ret, test_frame = cap.read()
+			if ret and test_frame is not None:
+				print(f"[INFO]: Successfully opened RGB camera at index {camera_index}")
+				break
+			else:
+				print(f"[INFO]: Camera {camera_index} opened but cannot read frames")
+				cap.release()
+				cap = None
+		else:
+			print(f"[INFO]: Could not open camera at index {camera_index}")
 	
 	if cap is None or not cap.isOpened():
-		print("[ERROR]: Could not open any camera device")
+		print("[ERROR]: Could not open any RGB camera device")
 		return
 	
-	cap.set(cv2.CAP_PROP_FOURCC,cv2.VideoWriter_fourcc('M','J','P','G'))
+	# Set video format - try YUYV first, then MJPG as fallback
+	cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc('Y','U','Y','V'))
+	# Set resolution
+	cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+	cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
 
 	# Define coordinates in object coordinate space (3D space)
 	obj_points = np.zeros((5, 3), np.float32)
@@ -65,6 +80,8 @@ def main():
 
 	estimated_pose = np.identity(n=4, dtype=np.float64) # Estimated pose matrix
 	desired_pose = np.identity(n=4, dtype=np.float64) # Desired pose matrix
+
+	print(f"desired_pose: {desired_pose}")
 
 	# Initialize variables to prevent segmentation faults
 	realworld_tvec = np.array([0.0, 0.0, 0.0])
