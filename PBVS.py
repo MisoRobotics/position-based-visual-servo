@@ -2,6 +2,8 @@ import cv2
 import cv2.aruco as aruco
 import numpy as np
 import rotm2euler
+import matplotlib
+matplotlib.use('Agg')  # Use non-interactive backend
 import matplotlib.pyplot as plt
 import math
 import os
@@ -31,9 +33,25 @@ def main():
 
 	# Define the 4X4 bit ArUco tag
 	ARUCO_DICT = aruco.getPredefinedDictionary(aruco.DICT_4X4_250)
+	
+	# Create ArUco detector with default parameters
+	aruco_params = aruco.DetectorParameters()
+	aruco_detector = aruco.ArucoDetector(ARUCO_DICT, aruco_params)
 
 	# Define camera to use and set resolution and frame rate
-	cap = cv2.VideoCapture(1)
+	# Try different camera indices until one works
+	cap = None
+	for camera_index in [0, 1, 2]:
+		cap = cv2.VideoCapture(camera_index)
+		if cap.isOpened():
+			print(f"[INFO]: Successfully opened camera at index {camera_index}")
+			break
+		cap.release()
+	
+	if cap is None or not cap.isOpened():
+		print("[ERROR]: Could not open any camera device")
+		return
+	
 	cap.set(cv2.CAP_PROP_FOURCC,cv2.VideoWriter_fourcc('M','J','P','G'))
 
 	# Define coordinates in object coordinate space (3D space)
@@ -48,6 +66,13 @@ def main():
 	estimated_pose = np.identity(n=4, dtype=np.float64) # Estimated pose matrix
 	desired_pose = np.identity(n=4, dtype=np.float64) # Desired pose matrix
 
+	# Initialize variables to prevent segmentation faults
+	realworld_tvec = np.array([0.0, 0.0, 0.0])
+	estimated_euler_angles = np.array([0.0, 0.0, 0.0])
+	desired_realworld_tvec = np.array([0.0, 0.0, 0.0])
+	desired_euler_angles = np.array([0.0, 0.0, 0.0])
+	roll, pitch, yaw = 0.0, 0.0, 0.0
+
 	# Lists that will store pose info to plot it afterwards
 	roll_list, pitch_list, yaw_list = [], [], []
 	x_list, y_list, z_list = [], [], []
@@ -56,9 +81,14 @@ def main():
 	time_list = []
 
 	if args.show_charts:
-		figure1, ax1 = plt.subplots(nrows=2, ncols=1, figsize=(7, 5))
-		figure2, ax2 = plt.subplots(nrows=2, ncols=1, figsize=(7, 5))
-		start_time = time.time()
+		try:
+			figure1, ax1 = plt.subplots(nrows=2, ncols=1, figsize=(7, 5))
+			figure2, ax2 = plt.subplots(nrows=2, ncols=1, figsize=(7, 5))
+			start_time = time.time()
+			plt.ion()  # Turn on interactive mode
+		except Exception as e:
+			print(f"[ERROR]: Failed to initialize plots: {e}")
+			args.show_charts = False
 
 	if args.show_gui:
 		# Set up the GUI window to display the info
@@ -69,6 +99,10 @@ def main():
 	while True:
 		# Read frames of the camera
 		ret, frame = cap.read()
+		
+		if not ret or frame is None:
+			print("[ERROR]: Failed to read frame from camera")
+			break
 
 		if args.show_gui:
 			cv2.namedWindow(root)
@@ -77,10 +111,11 @@ def main():
 		# Convert image to gray scale
 		frame_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
-		corners, ids, rejected = aruco.detectMarkers(frame_gray, ARUCO_DICT, K, dist)
+		corners, ids, rejected = aruco_detector.detectMarkers(frame_gray)
 		
 		# Verify at least one ArUco marker was detected
-		if len(corners) > 0 or ids is not None:
+		if len(corners) > 0 and ids is not None:
+			marker_detected = False
 			try:
 				desired_pose = np.load('bin/desired_pose.npy')
 				desired_realworld_tvec = np.load('bin/desired_realworld_tvec.npy')
@@ -136,45 +171,53 @@ def main():
 						# Construct homogeneous transformation matrix
 						estimated_pose[:3, :3] = R
 						estimated_pose[:3, 3] = realworld_tvec
+						
+						marker_detected = True
 					except IndexError:
 						print('[INFO]: IndexError handled')
+					except Exception as e:
+						print(f'[INFO]: Exception handled: {e}')
 					continue
 
-			if args.show_gui:
+			if args.show_gui and marker_detected:
 				GUI.display_info_on_screen(img=frame, tvec=realworld_tvec, euler=estimated_euler_angles,
 					tvec_d=desired_realworld_tvec, euler_d=desired_euler_angles)
 
-			# Store pose, and pose error values to plot them
-			x_list.append(realworld_tvec[0])
-			y_list.append(realworld_tvec[1])
-			z_list.append(realworld_tvec[2])
+			# Store pose, and pose error values to plot them only if marker was detected
+			if marker_detected:
+				x_list.append(realworld_tvec[0])
+				y_list.append(realworld_tvec[1])
+				z_list.append(realworld_tvec[2])
 
-			roll_list.append(roll)
-			pitch_list.append(pitch)
-			yaw_list.append(yaw)
+				roll_list.append(roll)
+				pitch_list.append(pitch)
+				yaw_list.append(yaw)
 
-			x_e_list.append(realworld_tvec[0] - desired_realworld_tvec[0]) 
-			y_e_list.append(realworld_tvec[1] - desired_realworld_tvec[1]) 
-			z_e_list.append(realworld_tvec[2] - desired_realworld_tvec[2]) 
+				x_e_list.append(realworld_tvec[0] - desired_realworld_tvec[0]) 
+				y_e_list.append(realworld_tvec[1] - desired_realworld_tvec[1]) 
+				z_e_list.append(realworld_tvec[2] - desired_realworld_tvec[2]) 
 
-			roll_e_list.append(roll - desired_euler_angles[0])
-			pitch_e_list.append(pitch - desired_euler_angles[1])
-			yaw_e_list.append(yaw - desired_euler_angles[2])
+				roll_e_list.append(roll - desired_euler_angles[0])
+				pitch_e_list.append(pitch - desired_euler_angles[1])
+				yaw_e_list.append(yaw - desired_euler_angles[2])
 
+				if args.show_charts:
+					try:
+						current_time = time.time() - start_time
+						time_list.append(current_time)
+						GUI.display_pose_graphs(time=time_list, current_time=current_time, x=x_list, y=y_list,
+							z=z_list, R= roll_list, P=pitch_list, Y=yaw_list, axis=ax1)
 
-			if args.show_charts:
-				current_time = time.time() - start_time
-				time_list.append(current_time)
-				GUI.display_pose_graphs(time=time_list, current_time=current_time, x=x_list, y=y_list,
-					z=z_list, R= roll_list, P=pitch_list, Y=yaw_list, axis=ax1)
+						GUI.display_error_graphs(time=time_list, current_time=current_time, x_e=x_e_list,
+							y_e=y_e_list, z_e=z_e_list, R_e= roll_e_list, P_e=pitch_e_list, Y_e=yaw_e_list,
+							axis=ax2)
+						
+						plt.pause(0.001) # To constantly refresh the graph
+					except Exception as e:
+						print(f"[ERROR]: Plotting error: {e}")
+						args.show_charts = False
 
-				GUI.display_error_graphs(time=time_list, current_time=current_time, x_e=x_e_list,
-					y_e=y_e_list, z_e=z_e_list, R_e= roll_e_list, P_e=pitch_e_list, Y_e=yaw_e_list,
-					axis=ax2)
-
-			plt.pause(0.001) # To constantly refresh the graph
-
-			if args.show_gui:
+			if args.show_gui and marker_detected:
 				GUI.display_translation_info(img=img_info, tvec=realworld_tvec,
 					tvec_d=desired_realworld_tvec)
 				GUI.display_rotation_info(img=img_info, euler=estimated_euler_angles,
@@ -190,15 +233,20 @@ def main():
 
 		# If 'q' pressed, save the current pose of the ArUco marker 
 		if cv2.waitKey(1) & 0xFF == ord('q'):
-			desired_pose = estimated_pose
-			desired_euler_angles = estimated_euler_angles
-			desired_realworld_tvec = realworld_tvec
+			if 'estimated_pose' in locals() and 'estimated_euler_angles' in locals() and 'realworld_tvec' in locals():
+				desired_pose = estimated_pose
+				desired_euler_angles = estimated_euler_angles
+				desired_realworld_tvec = realworld_tvec
 
-			np.save('bin/desired_pose.npy', desired_pose)
-			np.save('bin/desired_euler_angles.npy', desired_euler_angles)
-			np.save('bin/desired_realworld_tvec.npy', desired_realworld_tvec)
-
-			print('[INFO]: ArUco marker pose saved')
+				try:
+					np.save('bin/desired_pose.npy', desired_pose)
+					np.save('bin/desired_euler_angles.npy', desired_euler_angles)
+					np.save('bin/desired_realworld_tvec.npy', desired_realworld_tvec)
+					print('[INFO]: ArUco marker pose saved')
+				except Exception as e:
+					print(f'[ERROR]: Failed to save pose: {e}')
+			else:
+				print('[WARNING]: No marker detected yet, cannot save pose')
 
 		# If ESC pressed exit
 		if cv2.waitKey(1) & 0xFF == 27:
