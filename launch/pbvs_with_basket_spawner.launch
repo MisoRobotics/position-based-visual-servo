@@ -28,7 +28,13 @@
     </node>
     
     <!-- Static transform from tool_gripper_tool0 to camera_frame -->
+    <!-- This transform should already exist in the robot's TF tree -->
     <!-- <node pkg="tf" type="static_transform_publisher" name="camera_tf_broadcaster"
           args="0 0 0 0 0 0 tool_gripper_tool0 camera_frame 100" /> -->
+    
+    <!-- Additional static transform from base_link to camera_frame for testing -->
+    <!-- Uncomment this if you want to see camera_frame relative to base_link -->
+    <!-- <node pkg="tf" type="static_transform_publisher" name="base_to_camera_tf_broadcaster"
+          args="0.5 0.2 1.0 0 0.5236 0 base_link camera_frame 100" /> -->
           
 </launch>

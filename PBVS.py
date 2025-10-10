@@ -14,12 +14,31 @@ import argparse
 
 # Command line arguments
 parser = argparse.ArgumentParser(description='Implements the Position-Based Visual Servo.')
-parser.add_argument('-sc', '--show_charts', type=bool, action=argparse.BooleanOptionalAction,
-	metavar='', required=False, help='Shows the charts of position and orientationin real time')
-parser.add_argument('-sg', '--show_gui', default=True, type=bool, 
-	action=argparse.BooleanOptionalAction, metavar='', required=False,
-	help='Shows the gui to reach the desired pose of the ArUco marker')
+# parser.add_argument('-sc', '--show_charts', type=bool, action=argparse.BooleanOptionalAction,
+# 	metavar='', required=False, help='Shows the charts of position and orientationin real time')
+# parser.add_argument('--show_charts', dest='show_charts', action='store_true', help="Show charts")
+# parser.add_argument('--no-show_charts', dest='show_charts', action='store_false', help="Do not show charts")
+# parser.set_defaults(show_charts=False)
+# parser.add_argument('-sg', '--show_gui', default=True, type=bool, 
+# 	action=argparse.BooleanOptionalAction, metavar='', required=False,
+# 	help='Shows the gui to reach the desired pose of the ArUco marker')
+# args = parser.parse_args()
+
+parser.add_argument(
+    '--show_gui', dest='show_gui', action='store_true',
+    help='Shows the GUI to reach the desired pose of the ArUco marker'
+)
+parser.add_argument(
+    '--no-show_gui', dest='show_gui', action='store_false',
+    help='Disables the GUI'
+)
+parser.set_defaults(show_gui=True)
+parser.add_argument('--show_charts', dest='show_charts', action='store_true', help='Show charts')
+parser.add_argument('--no-show_charts', dest='show_charts', action='store_false', help='Do not show charts')
+parser.set_defaults(show_charts=False)
+
 args = parser.parse_args()
+print(args.show_charts)
 
 MARKER_SIZE = 21.5 # milimeters - adjusted for accuracy
 RED = (0, 0, 255)

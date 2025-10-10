@@ -14,6 +14,8 @@ from std_msgs.msg import Header
 from sensor_msgs.msg import Image
 from cv_bridge import CvBridge
 import tf.transformations as tf_trans
+import tf2_ros
+import tf2_geometry_msgs
 
 class PBVSPosePublisher:
     def __init__(self):
@@ -23,6 +25,10 @@ class PBVSPosePublisher:
         # Initialize camera capture variable
         self.cap = None
         
+        # TF2 buffer and listener for coordinate transformations
+        self.tf_buffer = tf2_ros.Buffer()
+        self.tf_listener = tf2_ros.TransformListener(self.tf_buffer)
+        
         # Publishers
         self.pose_pub = rospy.Publisher('/aruco_pose', PoseStamped, queue_size=10)
         self.image_pub = rospy.Publisher('/camera_image', Image, queue_size=1)
@@ -31,7 +37,7 @@ class PBVSPosePublisher:
         self.bridge = CvBridge()
         
         # ArUco parameters
-        self.MARKER_SIZE = 21.5  # millimeters
+        self.MARKER_SIZE = 21.25  # millimeters
         self.ARUCO_DICT = aruco.getPredefinedDictionary(aruco.DICT_4X4_250)
         
         # Create detector parameters - compatible with different OpenCV versions
@@ -78,7 +84,12 @@ class PBVSPosePublisher:
         self.obj_points[4, 0], self.obj_points[4, 1] = -self.MARKER_SIZE/2, self.MARKER_SIZE/2
         
         # Initialize camera
-        self.init_camera()
+        if not self.init_camera():
+            rospy.logerr("Failed to initialize camera. Exiting.")
+            return
+        
+        # Check camera frame transform
+        self.check_camera_frame_transform()
         
         # Rate for publishing
         self.rate = rospy.Rate(30)  # 30 Hz
@@ -86,25 +97,62 @@ class PBVSPosePublisher:
         rospy.loginfo("PBVS Pose Publisher initialized")
     
     def init_camera(self):
-        """Initialize the RGB camera"""
-        rgb_camera_indices = [4, 2, 1, 3, 5]  # Prioritize RGB cameras
-        self.cap = None
+        """Initialize the RGB camera with user selection"""
+        # Scan for available cameras and let user select
+        rospy.loginfo("Scanning for available cameras...")
+        available_cameras = []
         
-        for camera_index in rgb_camera_indices:
-            cap = cv2.VideoCapture(camera_index)
-            if cap.isOpened():
-                ret, test_frame = cap.read()
+        # Test camera indices 0-15 to find working cameras
+        for i in range(16):
+            test_cap = cv2.VideoCapture(i)
+            if test_cap.isOpened():
+                ret, test_frame = test_cap.read()
                 if ret and test_frame is not None:
-                    rospy.loginfo(f"Successfully opened RGB camera at index {camera_index}")
-                    self.cap = cap
+                    # Get camera info if possible
+                    width = int(test_cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+                    height = int(test_cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                    fps = int(test_cap.get(cv2.CAP_PROP_FPS))
+                    available_cameras.append({
+                        'index': i,
+                        'device': f'/dev/video{i}',
+                        'resolution': f'{width}x{height}',
+                        'fps': fps
+                    })
+                    rospy.loginfo(f"Found working camera at /dev/video{i} ({width}x{height} @ {fps}fps)")
+                test_cap.release()
+        
+        if not available_cameras:
+            rospy.logerr("No working cameras found!")
+            return False
+        
+        # Display available cameras and let user choose
+        print("\n[CAMERA SELECTION]")
+        print("Available cameras:")
+        for i, cam in enumerate(available_cameras):
+            print(f"  {i+1}. {cam['device']} - {cam['resolution']} @ {cam['fps']}fps")
+        
+        while True:
+            try:
+                choice = input(f"\nSelect camera (1-{len(available_cameras)}) or 'q' to quit: ").strip()
+                if choice.lower() == 'q':
+                    rospy.loginfo("User quit camera selection")
+                    return False
+                
+                choice_idx = int(choice) - 1
+                if 0 <= choice_idx < len(available_cameras):
+                    selected_camera = available_cameras[choice_idx]
+                    camera_index = selected_camera['index']
+                    rospy.loginfo(f"Selected camera {selected_camera['device']}")
                     break
                 else:
-                    cap.release()
-            else:
-                rospy.loginfo(f"Could not open camera at index {camera_index}")
+                    print(f"[ERROR]: Please enter a number between 1 and {len(available_cameras)}")
+            except ValueError:
+                print("[ERROR]: Please enter a valid number or 'q' to quit")
         
-        if self.cap is None:
-            rospy.logerr("Could not open any RGB camera device")
+        # Open the selected camera
+        self.cap = cv2.VideoCapture(camera_index)
+        if not self.cap.isOpened():
+            rospy.logerr(f"Could not open selected camera {selected_camera['device']}")
             return False
         
         # Set camera properties
@@ -113,6 +161,56 @@ class PBVSPosePublisher:
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
         
         return True
+    
+    def check_camera_frame_transform(self):
+        """Check and display the transform from camera_frame to base_link"""
+        try:
+            # Wait a bit for TF to be available
+            rospy.sleep(1.0)
+            
+            # Check if transform exists from camera_frame to base_link
+            if self.tf_buffer.can_transform('base_link', 'camera_frame', rospy.Time(0), rospy.Duration(2.0)):
+                transform = self.tf_buffer.lookup_transform('base_link', 'camera_frame', rospy.Time(0))
+                
+                # Extract position and orientation
+                pos = transform.transform.translation
+                rot = transform.transform.rotation
+                
+                # Convert quaternion to Euler angles for easier reading
+                euler = tf_trans.euler_from_quaternion([rot.x, rot.y, rot.z, rot.w])
+                roll_deg = math.degrees(euler[0])
+                pitch_deg = math.degrees(euler[1])
+                yaw_deg = math.degrees(euler[2])
+                
+                rospy.loginfo("=" * 60)
+                rospy.loginfo("CAMERA FRAME TRANSFORM INFO")
+                rospy.loginfo("=" * 60)
+                rospy.loginfo(f"Transform from 'base_link' to 'camera_frame':")
+                rospy.loginfo(f"Position (meters):")
+                rospy.loginfo(f"  X: {pos.x:.4f}")
+                rospy.loginfo(f"  Y: {pos.y:.4f}")
+                rospy.loginfo(f"  Z: {pos.z:.4f}")
+                rospy.loginfo(f"Orientation (degrees):")
+                rospy.loginfo(f"  Roll:  {roll_deg:.2f}")
+                rospy.loginfo(f"  Pitch: {pitch_deg:.2f}")
+                rospy.loginfo(f"  Yaw:   {yaw_deg:.2f}")
+                rospy.loginfo(f"Quaternion:")
+                rospy.loginfo(f"  X: {rot.x:.4f}")
+                rospy.loginfo(f"  Y: {rot.y:.4f}")
+                rospy.loginfo(f"  Z: {rot.z:.4f}")
+                rospy.loginfo(f"  W: {rot.w:.4f}")
+                rospy.loginfo("=" * 60)
+                
+            else:
+                rospy.logwarn("Cannot find transform from 'base_link' to 'camera_frame'")
+                rospy.logwarn("Available frames might include:")
+                # Get available frames
+                frame_list = self.tf_buffer.all_frames_as_string()
+                rospy.logwarn(frame_list)
+                
+        except Exception as e:
+            rospy.logwarn(f"Error checking camera frame transform: {e}")
+            rospy.logwarn("This might be normal if no static transform publisher is running")
     
     def euler_to_quaternion(self, roll, pitch, yaw):
         """Convert Euler angles to quaternion"""
@@ -223,14 +321,14 @@ class PBVSPosePublisher:
                             axis_points = np.float32([[30, 0, 0], [0, -30, 0], [0, 0, -30]]).reshape(-1, 3)
                             img_pts, _ = cv2.projectPoints(axis_points, rvec, tvec, self.K, self.dist)
                             
-                            # Draw axes
-                            corner = tuple(marker_corners[0].astype(int))
+                            # Draw axes from the center of the marker
+                            center_point = tuple(aruco_center)
                             img_pts = np.int32(img_pts).reshape(-1, 2)
                             
                             # X-axis (red), Y-axis (green), Z-axis (blue)
-                            cv2.line(frame, corner, tuple(img_pts[0]), (0, 0, 255), 3)  # X - Red
-                            cv2.line(frame, corner, tuple(img_pts[1]), (0, 255, 0), 3)  # Y - Green
-                            cv2.line(frame, corner, tuple(img_pts[2]), (255, 0, 0), 3)  # Z - Blue
+                            cv2.line(frame, center_point, tuple(img_pts[0]), (0, 0, 255), 3)  # X - Red
+                            cv2.line(frame, center_point, tuple(img_pts[1]), (0, 255, 0), 3)  # Y - Green
+                            cv2.line(frame, center_point, tuple(img_pts[2]), (255, 0, 0), 3)  # Z - Blue
                             
                     except Exception as e:
                         rospy.logwarn(f"Error processing marker {marker_id}: {e}")
@@ -256,7 +354,10 @@ class PBVSPosePublisher:
 def main():
     try:
         pbvs_publisher = PBVSPosePublisher()
-        pbvs_publisher.detect_and_publish_pose()
+        if pbvs_publisher.cap is not None:  # Check if camera was successfully initialized
+            pbvs_publisher.detect_and_publish_pose()
+        else:
+            rospy.logerr("Camera initialization failed. Cannot proceed.")
     except rospy.ROSInterruptException:
         rospy.loginfo("PBVS Pose Publisher interrupted")
     except Exception as e:
