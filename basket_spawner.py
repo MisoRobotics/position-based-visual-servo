@@ -61,10 +61,9 @@ class BasketSpawner:
         self.fryer_tool_slot_poses = {}  # Initialize empty dict first to ensure attribute exists
         
         try:
+            # Focus only on fryer_3_right_slot
             fryer_configs = [
-                (1, FryerSlot.LEFT), (1, FryerSlot.RIGHT),
-                (2, FryerSlot.LEFT), (2, FryerSlot.RIGHT),
-                (3, FryerSlot.LEFT), (3, FryerSlot.RIGHT)
+                (3, FryerSlot.RIGHT)
             ]
             
             for fryer_id, slot in fryer_configs:
@@ -81,7 +80,7 @@ class BasketSpawner:
                 except Exception as e:
                     rospy.logwarn(f"Could not get pose for fryer_{fryer_id}_slot_{slot}: {e}")
 
-            rospy.loginfo(f"Cached {len(self.fryer_tool_slot_poses)} fryer tool slot poses")
+            rospy.loginfo(f"Cached {len(self.fryer_tool_slot_poses)} fryer tool slot poses (focusing on fryer_3_right_slot)")
             
         except Exception as e:
             rospy.logerr(f"Error initializing fryer tool slot poses: {e}")
@@ -211,7 +210,6 @@ class BasketSpawner:
         # Only calculate offset if ArUco marker is currently visible
         if not self.aruco_marker_visible:
             return
-        # rospy.logwarn(observed_pose)
         
         # Check if fryer tool slot poses are available
         if not hasattr(self, 'fryer_tool_slot_poses') or not self.fryer_tool_slot_poses:
@@ -232,12 +230,12 @@ class BasketSpawner:
             
             # DEBUG: Log the transformation details
             rospy.loginfo_throttle(5.0, 
-                f"DEBUG - Transform chain details:\n"
-                f"  Original observed pose ({observed_pose.header.frame_id}):\n"
-                f"    Position: ({observed_pose.pose.position.x:.3f}, {observed_pose.pose.position.y:.3f}, {observed_pose.pose.position.z:.3f})\n"
-                f"  Transformed to {world_frame}:\n"
-                f"    Position: ({observed_pose_world.pose.position.x:.3f}, {observed_pose_world.pose.position.y:.3f}, {observed_pose_world.pose.position.z:.3f})\n"
-                f"  Transform from {observed_pose.header.frame_id} to {world_frame}:\n"
+                f"DEBUG - Transform chain details:\\n"
+                f"  Original observed pose ({observed_pose.header.frame_id}):\\n"
+                f"    Position: ({observed_pose.pose.position.x:.3f}, {observed_pose.pose.position.y:.3f}, {observed_pose.pose.position.z:.3f})\\n"
+                f"  Transformed to {world_frame}:\\n"
+                f"    Position: ({observed_pose_world.pose.position.x:.3f}, {observed_pose_world.pose.position.y:.3f}, {observed_pose_world.pose.position.z:.3f})\\n"
+                f"  Transform from {observed_pose.header.frame_id} to {world_frame}:\\n"
                 f"    Translation: ({transform_to_world.transform.translation.x:.3f}, {transform_to_world.transform.translation.y:.3f}, {transform_to_world.transform.translation.z:.3f})")
             
             # Find the closest tool slot frame using pre-calculated poses
@@ -246,18 +244,8 @@ class BasketSpawner:
             
             for (fryer_id, slot), expected_pose in self.fryer_tool_slot_poses.items():
                 try:
-                    # rospy.logwarn(f"Comparing with fryer_{fryer_id}_slot_{slot}")
-
-                    # Transform the fryer slot pose to the front marker pose
+                    # Transform the fryer slot pose to the front marker pose for distance calculation
                     expected_marker_pose = self.apply_front_marker_transform(expected_pose)
-                    
-                    # DEBUG: Log the first slot transformation for debugging
-                    if fryer_id == 2 and slot == "left":
-                        rospy.loginfo_throttle(5.0,
-                            f"DEBUG - Fryer slot to marker transform for fryer_2_left:\n"
-                            f"  Original slot pose: ({expected_pose.position.x:.3f}, {expected_pose.position.y:.3f}, {expected_pose.position.z:.3f})\n"
-                            f"  Expected marker pose: ({expected_marker_pose.position.x:.3f}, {expected_marker_pose.position.y:.3f}, {expected_marker_pose.position.z:.3f})\n"
-                            f"  Front marker offset applied: (0.096, 0, -0.014755) + rotation")
                     
                     # Calculate distance between observed and expected marker positions
                     dx = observed_pose_world.pose.position.x - expected_marker_pose.position.x
@@ -271,7 +259,7 @@ class BasketSpawner:
                             'fryer_id': fryer_id,
                             'slot': slot,
                             'pose': expected_pose,
-                            'marker_pose': expected_marker_pose,  # Store the transformed marker pose
+                            'marker_pose': expected_marker_pose,
                             'distance': distance
                         }
                         
@@ -280,24 +268,112 @@ class BasketSpawner:
                     continue
             
             if closest_slot_info:
-                # rospy.logwarn("Inside here")
-                # Calculate and log the offset using the transformed marker pose
-                expected_marker_pose = closest_slot_info['marker_pose']
+                # Calculate offset in FRYER_SLOT frame instead of marker frame
+                expected_slot_pose = closest_slot_info['pose']
                 
-                # Position offset (between observed marker and expected marker position)
-                pos_offset_x = observed_pose_world.pose.position.x - expected_marker_pose.position.x
-                pos_offset_y = observed_pose_world.pose.position.y - expected_marker_pose.position.y
-                pos_offset_z = observed_pose_world.pose.position.z - expected_marker_pose.position.z
-                pos_offset_magnitude = (pos_offset_x**2 + pos_offset_y**2 + pos_offset_z**2)**0.5
+                # To get offset in fryer_slot frame, we need to:
+                # 1. Convert observed marker pose back to equivalent slot pose
+                # 2. Compare with expected slot pose
+                
+                # Step 1: Convert observed marker pose to equivalent slot pose
+                # This is the inverse of apply_front_marker_transform()
+                observed_slot_pose = self.inverse_front_marker_transform(observed_pose_world.pose)
+                
+                # DEBUG: Verify the transform round-trip
+                test_marker_pose = self.apply_front_marker_transform(expected_slot_pose)
+                test_slot_pose_back = self.inverse_front_marker_transform(test_marker_pose)
+                
+                rospy.loginfo_throttle(5.0, 
+                    f"DEBUG - Transform round-trip verification:\\n"
+                    f"  Original expected slot pose: ({expected_slot_pose.position.x:.3f}, {expected_slot_pose.position.y:.3f}, {expected_slot_pose.position.z:.3f})\\n"
+                    f"  After forward transform:     ({test_marker_pose.position.x:.3f}, {test_marker_pose.position.y:.3f}, {test_marker_pose.position.z:.3f})\\n"
+                    f"  After inverse transform:     ({test_slot_pose_back.position.x:.3f}, {test_slot_pose_back.position.y:.3f}, {test_slot_pose_back.position.z:.3f})\\n"
+                    f"  Round-trip error: ({abs(expected_slot_pose.position.x - test_slot_pose_back.position.x):.6f}, "
+                    f"{abs(expected_slot_pose.position.y - test_slot_pose_back.position.y):.6f}, "
+                    f"{abs(expected_slot_pose.position.z - test_slot_pose_back.position.z):.6f})m")
+                
+                rospy.loginfo_throttle(5.0, 
+                    f"DEBUG - Pose comparison details:\\n"
+                    f"  Expected slot pose:   ({expected_slot_pose.position.x:.3f}, {expected_slot_pose.position.y:.3f}, {expected_slot_pose.position.z:.3f})\\n"
+                    f"  Observed slot pose:   ({observed_slot_pose.position.x:.3f}, {observed_slot_pose.position.y:.3f}, {observed_slot_pose.position.z:.3f})\\n"
+                    f"  Observed marker pose: ({observed_pose_world.pose.position.x:.3f}, {observed_pose_world.pose.position.y:.3f}, {observed_pose_world.pose.position.z:.3f})\\n"
+                    f"  Expected marker pose: ({closest_slot_info['marker_pose'].position.x:.3f}, {closest_slot_info['marker_pose'].position.y:.3f}, {closest_slot_info['marker_pose'].position.z:.3f})")
+                
+                # Step 2: Calculate offset in fryer_slot frame coordinates
+                slot_offset_x = observed_slot_pose.position.x - expected_slot_pose.position.x
+                slot_offset_y = observed_slot_pose.position.y - expected_slot_pose.position.y
+                slot_offset_z = observed_slot_pose.position.z - expected_slot_pose.position.z
+                slot_offset_magnitude = (slot_offset_x**2 + slot_offset_y**2 + slot_offset_z**2)**0.5
+                
+                # Also calculate the previous marker frame offset for comparison
+                expected_marker_pose = closest_slot_info['marker_pose']
+                marker_offset_x = observed_pose_world.pose.position.x - expected_marker_pose.position.x
+                marker_offset_y = observed_pose_world.pose.position.y - expected_marker_pose.position.y
+                marker_offset_z = observed_pose_world.pose.position.z - expected_marker_pose.position.z
+                marker_offset_magnitude = (marker_offset_x**2 + marker_offset_y**2 + marker_offset_z**2)**0.5
                 
                 slot_name = f"fryer_{closest_slot_info['fryer_id']}_{closest_slot_info['slot']}_slot"
                 rospy.loginfo_throttle(2.0, 
-                    f"Basket marker offset from {slot_name} (with front_marker transform applied):\n"
-                    f"  Position: ({pos_offset_x:.3f}, {pos_offset_y:.3f}, {pos_offset_z:.3f})m\n"
-                    f"  Distance: {pos_offset_magnitude:.3f}m")
+                    f"Basket offset analysis for {slot_name}:\\n"
+                    f"  FRYER_SLOT frame offset: ({slot_offset_x:.3f}, {slot_offset_y:.3f}, {slot_offset_z:.3f})m, magnitude: {slot_offset_magnitude:.3f}m\\n"
+                    f"  MARKER frame offset:     ({marker_offset_x:.3f}, {marker_offset_y:.3f}, {marker_offset_z:.3f})m, magnitude: {marker_offset_magnitude:.3f}m\\n"
+                    f"  Note: FRYER_SLOT frame offset shows basket position error relative to slot center")
                 
         except Exception as e:
             rospy.logwarn(f"Error calculating marker offset: {e}")
+    
+    def inverse_front_marker_transform(self, marker_pose_world):
+        """Convert marker pose back to equivalent slot pose (inverse of apply_front_marker_transform)"""
+        # Front marker transform from center of diamond
+        marker_translation = [0.096, 0, -0.014755]  # x, y, z in meters
+        marker_rotation_rpy = [0, -0.174533, 0]  # roll, pitch, yaw in radians (-10 degrees pitch)
+        
+        # Convert RPY to quaternion
+        marker_quat = tf_trans.quaternion_from_euler(
+            marker_rotation_rpy[0], 
+            marker_rotation_rpy[1], 
+            marker_rotation_rpy[2]
+        )
+        
+        # Create transformation matrix for the front marker offset
+        marker_transform_matrix = tf_trans.quaternion_matrix(marker_quat)
+        marker_transform_matrix[0:3, 3] = marker_translation
+        
+        # Convert marker pose to transformation matrix
+        marker_quat_world = [
+            marker_pose_world.orientation.x,
+            marker_pose_world.orientation.y, 
+            marker_pose_world.orientation.z,
+            marker_pose_world.orientation.w
+        ]
+        marker_translation_world = [
+            marker_pose_world.position.x,
+            marker_pose_world.position.y,
+            marker_pose_world.position.z
+        ]
+        
+        marker_transform_world = tf_trans.quaternion_matrix(marker_quat_world)
+        marker_transform_world[0:3, 3] = marker_translation_world
+        
+        # Apply inverse transform: slot_transform = marker_transform_world * inverse(marker_transform)
+        marker_transform_inv = np.linalg.inv(marker_transform_matrix)
+        slot_transform_matrix = np.dot(marker_transform_world, marker_transform_inv)
+        
+        # Extract position and orientation from result
+        slot_translation = slot_transform_matrix[0:3, 3]
+        slot_quat = tf_trans.quaternion_from_matrix(slot_transform_matrix)
+        
+        # Create the transformed pose
+        slot_pose = Pose()
+        slot_pose.position.x = slot_translation[0]
+        slot_pose.position.y = slot_translation[1] 
+        slot_pose.position.z = slot_translation[2]
+        slot_pose.orientation.x = slot_quat[0]
+        slot_pose.orientation.y = slot_quat[1]
+        slot_pose.orientation.z = slot_quat[2]
+        slot_pose.orientation.w = slot_quat[3]
+        
+        return slot_pose
     
     def check_pose_timeout(self, event):
         """Check if poses are still being received"""

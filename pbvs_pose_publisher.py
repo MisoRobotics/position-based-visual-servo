@@ -223,6 +223,37 @@ class PBVSPosePublisher:
         quat = tf_trans.quaternion_from_euler(roll_rad, pitch_rad, yaw_rad)
         return Quaternion(x=quat[0], y=quat[1], z=quat[2], w=quat[3])
     
+    def validate_pose(self, position, rotation_euler, marker_id):
+        """Validate if the calculated pose makes sense"""
+        x, y, z = position
+        roll, pitch, yaw = rotation_euler
+        
+        # Distance from camera
+        distance = math.sqrt(x**2 + y**2 + z**2)
+        
+        # Basic sanity checks
+        warnings = []
+        
+        # Check if marker is too close or too far
+        if distance < 50:  # Less than 5cm
+            warnings.append(f"Marker {marker_id} very close: {distance:.1f}mm")
+        elif distance > 5000:  # More than 5m
+            warnings.append(f"Marker {marker_id} very far: {distance:.1f}mm")
+        
+        # Check for extreme rotations
+        if abs(roll) > 170 or abs(pitch) > 170 or abs(yaw) > 170:
+            warnings.append(f"Marker {marker_id} extreme rotation: R{roll:.1f}° P{pitch:.1f}° Y{yaw:.1f}°")
+        
+        # Check if Z is negative (marker behind camera)
+        if z < 0:
+            warnings.append(f"Marker {marker_id} behind camera: Z={z:.1f}mm")
+        
+        # Log warnings
+        for warning in warnings:
+            rospy.logwarn_throttle(2.0, warning)
+        
+        return len(warnings) == 0  # Return True if no warnings
+    
     def detect_and_publish_pose(self):
         """Main loop to detect ArUco markers and publish poses"""
         while not rospy.is_shutdown():
@@ -292,6 +323,9 @@ class PBVSPosePublisher:
                             pitch, roll, yaw = rotm2euler.rotation_matrix_to_euler_angles(R)
                             pitch, roll, yaw = math.degrees(pitch), math.degrees(roll), math.degrees(yaw)
                             
+                            # Validate the calculated pose
+                            pose_valid = self.validate_pose(realworld_tvec, (roll, pitch, yaw), marker_id)
+                            
                             # Create and publish PoseStamped message
                             pose_msg = PoseStamped()
                             pose_msg.header = Header()
@@ -311,11 +345,19 @@ class PBVSPosePublisher:
                             # Publish pose
                             self.pose_pub.publish(pose_msg)
                             
-                            # Log pose information
+                            # Log detailed pose information for debugging
                             rospy.loginfo_throttle(1.0, 
                                 f"Marker {marker_id}: Pos({realworld_tvec[0]:.1f}, {realworld_tvec[1]:.1f}, {realworld_tvec[2]:.1f})mm "
                                 f"Rot({roll:.1f}, {pitch:.1f}, {yaw:.1f})deg"
                             )
+                            
+                            # Additional debug information (uncomment for detailed debugging)
+                            # rospy.loginfo(f"Raw rvec: {rvec.ravel()}")
+                            # rospy.loginfo(f"Raw tvec: {tvec.ravel()}")
+                            # rospy.loginfo(f"Flipped rvec: {rvec_flipped}")
+                            # rospy.loginfo(f"Flipped tvec: {tvec_flipped}")
+                            # rospy.loginfo(f"Rotation matrix:\n{R}")
+                            # rospy.loginfo(f"Distance from camera: {np.linalg.norm(realworld_tvec):.1f}mm")
                             
                             # Draw coordinate axes on the marker
                             axis_points = np.float32([[30, 0, 0], [0, -30, 0], [0, 0, -30]]).reshape(-1, 3)

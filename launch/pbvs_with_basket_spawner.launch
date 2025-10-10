@@ -1,9 +1,13 @@
 <launch>
-    <!-- PBVS Pose Publisher Node -->
+    <!-- Calibration mode parameter -->
+    <arg name="calibration_mode" default="false" doc="Set to true to run camera extrinsic calibration instead of normal operation"/>
+    
+    <!-- PBVS Pose Publisher Node (normal operation) -->
     <node name="pbvs_pose_publisher" 
           pkg="position_based_visual_servo" 
           type="pbvs_pose_publisher.py" 
-          output="screen">
+          output="screen"
+          unless="$(arg calibration_mode)">
         
         <!-- Remap topics if needed -->
         <remap from="/aruco_pose" to="/pbvs/aruco_pose"/>
@@ -15,7 +19,23 @@
         
     </node>
     
-    <!-- Basket Spawner Node -->
+    <!-- Camera Calibration Node (calibration mode) -->
+    <node name="camera_calibration_with_pbvs_camera" 
+          pkg="position_based_visual_servo" 
+          type="pbvs_camera_calibrator.py" 
+          output="screen"
+          if="$(arg calibration_mode)">
+        
+        <!-- Use same camera detection as pbvs_pose_publisher -->
+        <param name="target_slot" value="fryer_3_right_slot"/>
+        <param name="marker_size" value="21.5"/>
+        <param name="min_observations" value="20"/>
+        <param name="max_observations" value="100"/>
+        <param name="output_file" value="$(env HOME)/fryer_3_right_calibration.yaml"/>
+        
+    </node>
+    
+    <!-- Basket Spawner Node (always runs for reference) -->
     <node name="basket_spawner"
           pkg="position_based_visual_servo"
           type="basket_spawner.py"
