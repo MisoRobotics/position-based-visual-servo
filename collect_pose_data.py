@@ -284,6 +284,15 @@ class PoseDataCollector:
         print("This test helps verify your camera coordinate system.")
         print("Follow the instructions and observe the pose changes.")
         print()
+        print("📹 IMPORTANT: All directions are from the CAMERA'S PERSPECTIVE")
+        print("   • 'Right' = what the camera sees on its right side")
+        print("   • 'Left' = what the camera sees on its left side") 
+        print("   • 'Up' = higher in the camera's field of view")
+        print("   • 'Down' = lower in the camera's field of view")
+        print()
+        print("💡 Tip: If you're behind the camera looking at the marker,")
+        print("   the directions will be flipped from your perspective!")
+        print()
         
         tests = [
             {
@@ -293,22 +302,22 @@ class PoseDataCollector:
             },
             {
                 'name': 'Right Movement',
-                'instruction': 'Move marker to camera\'s RIGHT (same distance)',
+                'instruction': 'Move marker to the RIGHT as seen by the camera (camera\'s right side)',
                 'expected': 'X should increase (become more positive)'
             },
             {
                 'name': 'Left Movement', 
-                'instruction': 'Move marker to camera\'s LEFT (same distance)',
+                'instruction': 'Move marker to the LEFT as seen by the camera (camera\'s left side)',
                 'expected': 'X should decrease (become more negative)'
             },
             {
                 'name': 'Up Movement',
-                'instruction': 'Move marker ABOVE camera center (same distance)',
+                'instruction': 'Move marker UP as seen by the camera (higher in camera view)',
                 'expected': 'Y should change (+ or - depends on convention)'
             },
             {
                 'name': 'Down Movement',
-                'instruction': 'Move marker BELOW camera center (same distance)', 
+                'instruction': 'Move marker DOWN as seen by the camera (lower in camera view)', 
                 'expected': 'Y should change opposite to up movement'
             },
             {
@@ -369,25 +378,25 @@ class PoseDataCollector:
         
         if baseline and right_move:
             x_change = right_move['position']['x'] - baseline['position']['x']
-            print(f"Right movement: ΔX = {x_change:+.3f}")
+            print(f"Right movement (camera's right): ΔX = {x_change:+.3f}")
             if x_change > 0.01:
-                print("✅ X-axis: Increases to the right (standard)")
+                print("✅ X-axis: Increases to camera's right (standard)")
             elif x_change < -0.01:
-                print("⚠️  X-axis: Decreases to the right (may be flipped)")
+                print("⚠️  X-axis: Decreases to camera's right (may be flipped)")
             else:
                 print("❓ X-axis: No significant change")
         
         if baseline and left_move:
             x_change = left_move['position']['x'] - baseline['position']['x']
-            print(f"Left movement: ΔX = {x_change:+.3f}")
+            print(f"Left movement (camera's left): ΔX = {x_change:+.3f}")
             if x_change < -0.01:
-                print("✅ X-axis: Decreases to the left (standard)")
+                print("✅ X-axis: Decreases to camera's left (standard)")
             elif x_change > 0.01:
-                print("⚠️  X-axis: Increases to the left (may be flipped)")
+                print("⚠️  X-axis: Increases to camera's left (may be flipped)")
         
         if baseline and up_move:
             y_change = up_move['position']['y'] - baseline['position']['y']
-            print(f"Up movement: ΔY = {y_change:+.3f}")
+            print(f"Up movement (higher in camera view): ΔY = {y_change:+.3f}")
             if abs(y_change) > 0.01:
                 if y_change > 0:
                     print("📊 Y-axis: Increases upward")
@@ -398,7 +407,7 @@ class PoseDataCollector:
         
         if baseline and down_move:
             y_change = down_move['position']['y'] - baseline['position']['y']
-            print(f"Down movement: ΔY = {y_change:+.3f}")
+            print(f"Down movement (lower in camera view): ΔY = {y_change:+.3f}")
         
         # Check Z-axis consistency
         z_values = [r['position']['z'] for r in valid_results if r['position']['z'] > 0]
