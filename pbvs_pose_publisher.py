@@ -36,8 +36,8 @@ class PBVSPosePublisher:
         # CV Bridge for image conversion
         self.bridge = CvBridge()
         
-        # ArUco parameters
-        self.MARKER_SIZE = 21.25  # millimeters
+        # ArUco parameters (will be updated from calibration file if available)
+        self.MARKER_SIZE = 21.25  # millimeters (default)
         self.ARUCO_DICT = aruco.getPredefinedDictionary(aruco.DICT_4X4_250)
         
         # Create detector parameters - compatible with different OpenCV versions
@@ -68,6 +68,20 @@ class PBVSPosePublisher:
             with np.load(calibration_path) as X:
                 self.K = X['camera_matrix']
                 self.dist = X['dist']
+                
+                # Check if calibration file contains marker size information
+                if 'marker_length_mm' in X:
+                    self.MARKER_SIZE = float(X['marker_length_mm'])
+                    rospy.loginfo(f"Using marker size from calibration: {self.MARKER_SIZE:.2f}mm")
+                elif 'square_length_mm' in X:
+                    # For older calibration files that might only have square size
+                    # Note: This is a fallback, marker size should be used for individual marker detection
+                    square_size = float(X['square_length_mm'])
+                    rospy.logwarn(f"Only square size found in calibration ({square_size:.2f}mm), using default marker size")
+                    rospy.logwarn("Consider re-calibrating to save proper marker size")
+                else:
+                    rospy.logwarn(f"No marker size in calibration file, using default: {self.MARKER_SIZE:.2f}mm")
+                
             rospy.loginfo(f"Camera calibration loaded successfully from {calibration_path}")
             self.calibration_loaded = True
         except FileNotFoundError:
@@ -77,7 +91,7 @@ class PBVSPosePublisher:
             self.K = np.eye(3)
             self.dist = np.zeros((4, 1))
         
-        # Define 3D object points for the ArUco marker
+        # Define 3D object points for the ArUco marker (using actual marker size)
         self.obj_points = np.zeros((5, 3), np.float32)
         self.obj_points[1, 0], self.obj_points[1, 1], self.obj_points[2, 0] = -self.MARKER_SIZE/2, -self.MARKER_SIZE/2, self.MARKER_SIZE/2
         self.obj_points[2, 1], self.obj_points[3, 0], self.obj_points[3, 1] = -self.MARKER_SIZE/2, self.MARKER_SIZE/2, self.MARKER_SIZE/2
