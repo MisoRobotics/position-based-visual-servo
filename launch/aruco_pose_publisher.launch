@@ -1,0 +1,31 @@
+<?xml version="1.0"?>
+<launch>
+  <!-- ArUco Pose Publisher with RealSense Launch File -->
+  
+  <!-- Parameters -->
+  <arg name="use_realsense" default="true" doc="Use RealSense depth camera"/>
+  <arg name="depth_only" default="false" doc="Use depth-only positioning (no solvePnP)"/>
+  <arg name="show_gui" default="false" doc="Show GUI information overlay"/>
+  <arg name="show_charts" default="false" doc="Show real-time pose charts"/>
+  <arg name="topic_name" default="/aruco_pose" doc="ROS topic name for pose publishing"/>
+  <arg name="frame_id" default="camera_optical_frame" doc="Frame ID for published poses"/>
+  <arg name="marker_size" default="50.0" doc="ArUco marker size in mm"/>
+  <arg name="publish_rate" default="30.0" doc="ROS publishing rate in Hz"/>
+  
+  <!-- Launch the ArUco pose publisher node -->
+  <node name="aruco_pose_publisher" pkg="position_based_visual_servo" type="PBVS_realsense_ros.py" output="screen">
+    <param name="use_realsense" value="$(arg use_realsense)"/>
+    <param name="depth_only" value="$(arg depth_only)"/>
+    <param name="show_gui" value="$(arg show_gui)"/>
+    <param name="show_charts" value="$(arg show_charts)"/>
+    <param name="topic_name" value="$(arg topic_name)"/>
+    <param name="frame_id" value="$(arg frame_id)"/>
+    <param name="marker_size" value="$(arg marker_size)"/>
+    <param name="publish_rate" value="$(arg publish_rate)"/>
+  </node>
+  
+  <!-- Optional: Launch RViz for visualization -->
+  <arg name="rviz" default="false" doc="Launch RViz for pose visualization"/>
+  <node if="$(arg rviz)" name="rviz" pkg="rviz" type="rviz" args="-d $(find position_based_visual_servo)/config/aruco_pose.rviz" output="screen"/>
+  
+</launch>

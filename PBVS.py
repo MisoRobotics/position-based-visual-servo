@@ -12,14 +12,13 @@ import argparse
 
 # Command line arguments
 parser = argparse.ArgumentParser(description='Implements the Position-Based Visual Servo.')
-parser.add_argument('-sc', '--show_charts', type=bool, action=argparse.BooleanOptionalAction,
-	metavar='', required=False, help='Shows the charts of position and orientationin real time')
-parser.add_argument('-sg', '--show_gui', default=True, type=bool, 
-	action=argparse.BooleanOptionalAction, metavar='', required=False,
+parser.add_argument('-sc', '--show_charts', action='store_true',
+	help='Shows the charts of position and orientationin real time')
+parser.add_argument('-sg', '--show_gui', action='store_true', default=False,
 	help='Shows the gui to reach the desired pose of the ArUco marker')
 args = parser.parse_args()
 
-MARKER_SIZE = 95 # milimeters
+MARKER_SIZE = 21.5 # millimeters
 RED = (0, 0, 255)
 GREEN = (0, 255, 0)
 BLUE = (255, 0, 0)
@@ -31,9 +30,47 @@ def main():
 
 	# Define the 4X4 bit ArUco tag
 	ARUCO_DICT = aruco.getPredefinedDictionary(aruco.DICT_4X4_250)
+	
+	# Create detector - handle different OpenCV versions
+	try:
+		# Try newer OpenCV version (4.7+)
+		aruco_detector = aruco.ArucoDetector(ARUCO_DICT)
+		use_new_api = True
+	except AttributeError:
+		# Fall back to older OpenCV version
+		aruco_detector = None
+		detector_params = aruco.DetectorParameters_create()
+		use_new_api = False
 
 	# Define camera to use and set resolution and frame rate
-	cap = cv2.VideoCapture(1)
+	# Try different camera indices to find available camera
+	# For RealSense cameras, try color stream first
+	camera_indices = [8, 6, 4, 0, 1, 2, 3, 5, 7, 9]  # Start with likely color streams
+	cap = None
+	for camera_index in camera_indices:
+		try:
+			test_cap = cv2.VideoCapture(camera_index)
+			if test_cap.isOpened():
+				# Set a reasonable resolution to avoid issues
+				test_cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+				test_cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+				ret, test_frame = test_cap.read()
+				if ret and test_frame is not None and len(test_frame.shape) == 3:
+					cap = test_cap
+					print(f"Using camera index: {camera_index}")
+					print(f"Frame shape: {test_frame.shape}")
+					break
+				test_cap.release()
+		except Exception as e:
+			print(f"Error testing camera {camera_index}: {e}")
+			if 'test_cap' in locals():
+				test_cap.release()
+	
+	if cap is None:
+		print("Error: No suitable camera found. Please check camera connection.")
+		print("Note: RealSense cameras may require specific drivers or pyrealsense2.")
+		return
+	
 	cap.set(cv2.CAP_PROP_FOURCC,cv2.VideoWriter_fourcc('M','J','P','G'))
 
 	# Define coordinates in object coordinate space (3D space)
@@ -67,99 +104,117 @@ def main():
 		img_info = np.ones((600, 700, 3), np.uint8)
 
 	while True:
-		# Read frames of the camera
-		ret, frame = cap.read()
-
-		if args.show_gui:
-			cv2.namedWindow(root)
-			img_info = np.ones((600, 700, 3), np.uint8)
-
-		# Convert image to gray scale
-		frame_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-
-		corners, ids, rejected = aruco.detectMarkers(frame_gray, ARUCO_DICT, K, dist)
-		
-		# Verify at least one ArUco marker was detected
-		if len(corners) > 0 or ids is not None:
-			try:
-				desired_pose = np.load('bin/desired_pose.npy')
-				desired_realworld_tvec = np.load('bin/desired_realworld_tvec.npy')
-				desired_euler_angles = np.load('bin/desired_euler_angles.npy')
-			except FileNotFoundError:
-				print('[INFO]: FileNotFoundError handled, check if all .npy files were loaded')
-				pass
-
-			aruco.drawDetectedMarkers(frame, corners)
-
-			# Center point between the 4 corners
-			aruco_center = np.asarray((abs(corners[0][0][2][0] + corners[0][0][0][0])//2,
-				abs(corners[0][0][2][1] + corners[0][0][0][1])//2)).astype(int)
+		try:
+			# Read frames of the camera
+			ret, frame = cap.read()
 			
-			# Array with the center of the ArUco marker
-			new_corners = np.array([np.vstack((aruco_center, corners[0][0]))])
-
-			# Draw axis and corners of the markers
-			for marker in range(len(ids)):
-				for corner in range(4):
-					try:
-						# Find the rotation and translation vectors
-						_, rvec, tvec = cv2.solvePnP(obj_points, new_corners[marker], K, dist)
-
-						corner_x, corner_y = corners[marker][0, corner]
-						center_coordinates = tuple((int(corner_x), int(corner_y)))
-
-						cv2.circle(frame, center_coordinates, 3, BLUE, -1)
-						cv2.circle(frame, aruco_center, 3, BLUE, -1)
-
-						corner_xy_str = '({0}, {1})'.format(corner_x, corner_y)
-						cv2.putText(frame, corner_xy_str, center_coordinates, cv2.FONT_HERSHEY_PLAIN,
-							0.8, RED, 1, cv2.LINE_AA)
-
-						img_pts, jac = cv2.projectPoints(axis, rvec, tvec, K, dist)
-						aruco_axis.draw_axis(frame, new_corners[marker], img_pts)
-
-						rvec_flipped = -rvec.ravel()
-						tvec_flipped = -tvec.ravel()
-
-						# Convert rvec to a rotation matrix, and then to a Euler angles
-						R, jacobian = cv2.Rodrigues(rvec_flipped)
-						
-						# From image plane to world coordinates
-						realworld_tvec = np.dot(R, tvec_flipped)
-						realworld_tvec[1], realworld_tvec[2] = -realworld_tvec[1], -realworld_tvec[2]
-						
-						# Conversion euler angles in radians, and then to degrees
-						pitch, roll, yaw =  rotm2euler.rotation_matrix_to_euler_angles(R)
-						pitch, roll, yaw = math.degrees(pitch), math.degrees(roll), math.degrees(yaw)
-						estimated_euler_angles = np.array([roll, pitch, yaw])
-
-						# Construct homogeneous transformation matrix
-						estimated_pose[:3, :3] = R
-						estimated_pose[:3, 3] = realworld_tvec
-					except IndexError:
-						print('[INFO]: IndexError handled')
-					continue
+			# Check if frame was read successfully
+			if not ret or frame is None:
+				print("Error: Failed to read frame from camera")
+				break
 
 			if args.show_gui:
-				GUI.display_info_on_screen(img=frame, tvec=realworld_tvec, euler=estimated_euler_angles,
-					tvec_d=desired_realworld_tvec, euler_d=desired_euler_angles)
+				cv2.namedWindow(root)
+				img_info = np.ones((600, 700, 3), np.uint8)
 
-			# Store pose, and pose error values to plot them
-			x_list.append(realworld_tvec[0])
-			y_list.append(realworld_tvec[1])
-			z_list.append(realworld_tvec[2])
+			# Convert image to gray scale
+			frame_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
-			roll_list.append(roll)
-			pitch_list.append(pitch)
-			yaw_list.append(yaw)
+			try:
+				if use_new_api:
+					corners, ids, rejected = aruco_detector.detectMarkers(frame_gray)
+				else:
+					corners, ids, rejected = aruco.detectMarkers(frame_gray, ARUCO_DICT, parameters=detector_params)
+			except Exception as e:
+				print(f"Error in ArUco detection: {e}")
+				continue
+			
+			# Verify at least one ArUco marker was detected
+			if len(corners) > 0 or ids is not None:
+				try:
+					desired_pose = np.load('bin/desired_pose.npy')
+					desired_realworld_tvec = np.load('bin/desired_realworld_tvec.npy')
+					desired_euler_angles = np.load('bin/desired_euler_angles.npy')
+				except FileNotFoundError:
+					print('[INFO]: FileNotFoundError handled, check if all .npy files were loaded')
+					pass
 
-			x_e_list.append(realworld_tvec[0] - desired_realworld_tvec[0]) 
-			y_e_list.append(realworld_tvec[1] - desired_realworld_tvec[1]) 
-			z_e_list.append(realworld_tvec[2] - desired_realworld_tvec[2]) 
+				aruco.drawDetectedMarkers(frame, corners)
 
-			roll_e_list.append(roll - desired_euler_angles[0])
-			pitch_e_list.append(pitch - desired_euler_angles[1])
-			yaw_e_list.append(yaw - desired_euler_angles[2])
+				# Center point between the 4 corners
+				aruco_center = np.asarray((abs(corners[0][0][2][0] + corners[0][0][0][0])//2,
+					abs(corners[0][0][2][1] + corners[0][0][0][1])//2)).astype(int)
+				
+				# Array with the center of the ArUco marker
+				new_corners = np.array([np.vstack((aruco_center, corners[0][0]))])
+
+				# Draw axis and corners of the markers
+				for marker in range(len(ids)):
+					for corner in range(4):
+						try:
+							# Find the rotation and translation vectors
+							_, rvec, tvec = cv2.solvePnP(
+								obj_points, 
+								new_corners[marker].reshape(-1, 1, 2), 
+								K, 
+								dist
+							)
+
+							corner_x, corner_y = corners[marker][0, corner]
+							center_coordinates = tuple((int(corner_x), int(corner_y)))
+
+							cv2.circle(frame, center_coordinates, 3, BLUE, -1)
+							cv2.circle(frame, aruco_center, 3, BLUE, -1)
+
+							corner_xy_str = '({0}, {1})'.format(corner_x, corner_y)
+							cv2.putText(frame, corner_xy_str, center_coordinates, cv2.FONT_HERSHEY_PLAIN,
+								0.8, RED, 1, cv2.LINE_AA)
+
+							img_pts, jac = cv2.projectPoints(axis, rvec, tvec, K, dist)
+							aruco_axis.draw_axis(frame, new_corners[marker], img_pts)
+
+							rvec_flipped = -rvec.ravel()
+							tvec_flipped = -tvec.ravel()
+
+							# Convert rvec to a rotation matrix, and then to a Euler angles
+							R, jacobian = cv2.Rodrigues(rvec_flipped)
+							
+							# From image plane to world coordinates
+							realworld_tvec = np.dot(R, tvec_flipped)
+							realworld_tvec[1], realworld_tvec[2] = -realworld_tvec[1], -realworld_tvec[2]
+							
+							# Conversion euler angles in radians, and then to degrees
+							pitch, roll, yaw =  rotm2euler.rotation_matrix_to_euler_angles(R)
+							pitch, roll, yaw = math.degrees(pitch), math.degrees(roll), math.degrees(yaw)
+							estimated_euler_angles = np.array([roll, pitch, yaw])
+
+							# Construct homogeneous transformation matrix
+							estimated_pose[:3, :3] = R
+							estimated_pose[:3, 3] = realworld_tvec
+						except IndexError:
+							print('[INFO]: IndexError handled')
+							continue
+
+				if args.show_gui:
+					GUI.display_info_on_screen(img=frame, tvec=realworld_tvec, euler=estimated_euler_angles,
+						tvec_d=desired_realworld_tvec, euler_d=desired_euler_angles)
+
+				# Store pose, and pose error values to plot them
+				x_list.append(realworld_tvec[0])
+				y_list.append(realworld_tvec[1])
+				z_list.append(realworld_tvec[2])
+
+				roll_list.append(roll)
+				pitch_list.append(pitch)
+				yaw_list.append(yaw)
+
+				x_e_list.append(realworld_tvec[0] - desired_realworld_tvec[0]) 
+				y_e_list.append(realworld_tvec[1] - desired_realworld_tvec[1]) 
+				z_e_list.append(realworld_tvec[2] - desired_realworld_tvec[2]) 
+
+				roll_e_list.append(roll - desired_euler_angles[0])
+				pitch_e_list.append(pitch - desired_euler_angles[1])
+				yaw_e_list.append(yaw - desired_euler_angles[2])
 
 
 			if args.show_charts:

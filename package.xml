@@ -1,0 +1,23 @@
+<?xml version="1.0"?>
+<package format="2">
+  <name>position_based_visual_servo</name>
+  <version>1.0.0</version>
+  <description>Position-Based Visual Servo with RealSense depth camera and ROS publishing</description>
+
+  <maintainer email="developer@misorobotics.com">Miso Robotics</maintainer>
+
+  <license>MIT</license>
+
+  <buildtool_depend>catkin</buildtool_depend>
+
+  <depend>rospy</depend>
+  <depend>std_msgs</depend>
+  <depend>geometry_msgs</depend>
+  <depend>fiducial_msgs</depend>
+  <depend>tf</depend>
+  <depend>cv_bridge</depend>
+  <depend>sensor_msgs</depend>
+
+  <export>
+  </export>
+</package>
