@@ -46,16 +46,39 @@ GREEN = (0, 255, 0)
 BLUE = (255, 0, 0)
 
 def main():
+	global MARKER_SIZE
+	
 	# Read intrinsic parameters of the camera
 	with np.load('bin/camera_matrix.npz') as X:
-		K, dist, rvecs, tvecs = [X[i] for i in ('camera_matrix', 'dist', 'rvecs', 'tvecs')]
+		K = X['camera_matrix']
+		dist = X['dist']
+		# rvecs and tvecs are not needed for pose estimation - they're calibration-specific
+		# We'll calculate pose vectors for each detected marker instead
+		
+		# Check if calibration file contains marker size information
+		if 'marker_length_mm' in X:
+			MARKER_SIZE = float(X['marker_length_mm'])
+			print(f"Using marker size from calibration: {MARKER_SIZE:.2f}mm")
+		else:
+			print(f"No marker size in calibration file, using default: {MARKER_SIZE:.2f}mm")
 
 	# Define the 4X4 bit ArUco tag
 	ARUCO_DICT = aruco.getPredefinedDictionary(aruco.DICT_4X4_250)
 	
 	# Create ArUco detector with default parameters
-	aruco_params = aruco.DetectorParameters()
-	aruco_detector = aruco.ArucoDetector(ARUCO_DICT, aruco_params)
+	# Handle different OpenCV versions
+	try:
+		# For newer OpenCV versions (4.7+)
+		aruco_detector = aruco.ArucoDetector(ARUCO_DICT)
+	except AttributeError:
+		try:
+			# For OpenCV 4.5-4.6
+			aruco_params = aruco.DetectorParameters_create()
+			aruco_detector = aruco.ArucoDetector(ARUCO_DICT, aruco_params)
+		except AttributeError:
+			# For older OpenCV versions
+			aruco_params = aruco.DetectorParameters_create()
+			# Will use detectMarkers directly with dictionary and parameters
 
 	# Define camera to use and set resolution and frame rate
 	# Scan for available cameras and let user select
@@ -122,10 +145,14 @@ def main():
 	cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
 
 	# Define coordinates in object coordinate space (3D space)
-	obj_points = np.zeros((5, 3), np.float32)
-	obj_points[1, 0], obj_points[1, 1], obj_points[2, 0] = -MARKER_SIZE/2, -MARKER_SIZE/2, MARKER_SIZE/2
-	obj_points[2, 1], obj_points[3, 0], obj_points[3, 1] = -MARKER_SIZE/2, MARKER_SIZE/2, MARKER_SIZE/2
-	obj_points[4, 0], obj_points[4, 1] = -MARKER_SIZE/2, MARKER_SIZE/2
+	# Standard ArUco marker corners (4 points)
+	half_size = MARKER_SIZE / 2
+	obj_points = np.array([
+		[-half_size, -half_size, 0],  # bottom-left
+		[ half_size, -half_size, 0],  # bottom-right  
+		[ half_size,  half_size, 0],  # top-right
+		[-half_size,  half_size, 0]   # top-left
+	], dtype=np.float32)
 
 	# 3D axis coordinates to be drawn on the ArUco marker 
 	axis = np.float32([[45, 0, 0], [0, -45, 0], [0, 0, -45]]).reshape(-1, 3)
@@ -180,7 +207,16 @@ def main():
 		# Convert image to gray scale
 		frame_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
 
-		corners, ids, rejected = aruco_detector.detectMarkers(frame_gray)
+		# Detect ArUco markers - handle different OpenCV versions
+		try:
+			if 'aruco_detector' in locals():
+				corners, ids, rejected = aruco_detector.detectMarkers(frame_gray)
+			else:
+				# Fallback for older OpenCV versions
+				corners, ids, rejected = aruco.detectMarkers(frame_gray, ARUCO_DICT, parameters=aruco_params)
+		except Exception as e:
+			print(f"[ERROR]: ArUco detection failed: {e}")
+			corners, ids, rejected = [], None, []
 		
 		# Verify at least one ArUco marker was detected
 		if len(corners) > 0 and ids is not None:
@@ -195,57 +231,88 @@ def main():
 
 			aruco.drawDetectedMarkers(frame, corners)
 
-			# Center point between the 4 corners
-			aruco_center = np.asarray((abs(corners[0][0][2][0] + corners[0][0][0][0])//2,
-				abs(corners[0][0][2][1] + corners[0][0][0][1])//2)).astype(int)
-			
-			# Array with the center of the ArUco marker
-			new_corners = np.array([np.vstack((aruco_center, corners[0][0]))])
-
-			# Draw axis and corners of the markers
-			for marker in range(len(ids)):
-				for corner in range(4):
+			# Process each detected marker
+			for marker_idx in range(len(ids)):
+				try:
+					# Get corners for this specific marker
+					marker_corners = corners[marker_idx][0]
+					
+					# Calculate center point for visualization
+					aruco_center = np.mean(marker_corners, axis=0).astype(int)
+					
+					# Try the simplest possible approach - use basic arrays without any conversion
 					try:
-						# Find the rotation and translation vectors
-						_, rvec, tvec = cv2.solvePnP(obj_points, new_corners[marker], K, dist)
+						# Convert to the most basic format possible
+						object_points = np.array([
+							[-MARKER_SIZE/2, -MARKER_SIZE/2, 0],
+							[ MARKER_SIZE/2, -MARKER_SIZE/2, 0],
+							[ MARKER_SIZE/2,  MARKER_SIZE/2, 0],
+							[-MARKER_SIZE/2,  MARKER_SIZE/2, 0]
+						], dtype='float32')
+						
+						image_points = np.array(marker_corners, dtype='float32')
+						camera_matrix = np.array(K, dtype='float32')
+						distortion_coeffs = np.array(dist, dtype='float32').flatten()
+						
+						# Use the most basic solvePnP call
+						retval, rvec, tvec = cv2.solvePnP(
+							object_points,
+							image_points, 
+							camera_matrix,
+							distortion_coeffs
+						)
+						
+						if not retval:
+							print("solvePnP returned False")
+							continue
+							
+						success = True
+						
+					except Exception as e:
+						print(f"Basic solvePnP failed: {e}")
+						continue
 
-						corner_x, corner_y = corners[marker][0, corner]
-						center_coordinates = tuple((int(corner_x), int(corner_y)))
+					# Draw corners and center
+					for corner in range(4):
+						corner_x, corner_y = image_points[corner]
+						center_coordinates = (int(corner_x), int(corner_y))
 
 						cv2.circle(frame, center_coordinates, 3, BLUE, -1)
-						cv2.circle(frame, aruco_center, 3, BLUE, -1)
-
-						corner_xy_str = '({0}, {1})'.format(corner_x, corner_y)
+						
+						corner_xy_str = '({0:.0f}, {1:.0f})'.format(corner_x, corner_y)
 						cv2.putText(frame, corner_xy_str, center_coordinates, cv2.FONT_HERSHEY_PLAIN,
 							0.8, RED, 1, cv2.LINE_AA)
+					
+					# Draw center point
+					cv2.circle(frame, tuple(aruco_center), 3, BLUE, -1)
 
-						img_pts, jac = cv2.projectPoints(axis, rvec, tvec, K, dist)
-						aruco_axis.draw_axis(frame, new_corners[marker], img_pts)
+					# Draw axis
+					img_pts, jac = cv2.projectPoints(axis, rvec, tvec, camera_matrix, distortion_coeffs)
+					aruco_axis.draw_axis(frame, image_points, img_pts)
 
-						rvec_flipped = -rvec.ravel()
-						tvec_flipped = -tvec.ravel()
+					rvec_flipped = -rvec.ravel()
+					tvec_flipped = -tvec.ravel()
 
-						# Convert rvec to a rotation matrix, and then to a Euler angles
-						R, jacobian = cv2.Rodrigues(rvec_flipped)
-						
-						# From image plane to world coordinates
-						realworld_tvec = np.dot(R, tvec_flipped)
-						realworld_tvec[1], realworld_tvec[2] = -realworld_tvec[1], -realworld_tvec[2]
-						
-						# Conversion euler angles in radians, and then to degrees
-						pitch, roll, yaw =  rotm2euler.rotation_matrix_to_euler_angles(R)
-						pitch, roll, yaw = math.degrees(pitch), math.degrees(roll), math.degrees(yaw)
-						estimated_euler_angles = np.array([roll, pitch, yaw])
+					# Convert rvec to a rotation matrix, and then to a Euler angles
+					R, jacobian = cv2.Rodrigues(rvec_flipped)
+					
+					# From image plane to world coordinates
+					realworld_tvec = np.dot(R, tvec_flipped)
+					realworld_tvec[1], realworld_tvec[2] = -realworld_tvec[1], -realworld_tvec[2]
+					
+					# Conversion euler angles in radians, and then to degrees
+					pitch, roll, yaw =  rotm2euler.rotation_matrix_to_euler_angles(R)
+					pitch, roll, yaw = math.degrees(pitch), math.degrees(roll), math.degrees(yaw)
+					estimated_euler_angles = np.array([roll, pitch, yaw])
 
-						# Construct homogeneous transformation matrix
-						estimated_pose[:3, :3] = R
-						estimated_pose[:3, 3] = realworld_tvec
-						
-						marker_detected = True
-					except IndexError:
-						print('[INFO]: IndexError handled')
-					except Exception as e:
-						print(f'[INFO]: Exception handled: {e}')
+					# Construct homogeneous transformation matrix
+					estimated_pose[:3, :3] = R
+					estimated_pose[:3, 3] = realworld_tvec
+					
+					marker_detected = True
+					
+				except Exception as e:
+					print(f'[INFO]: Exception handled for marker {marker_idx}: {e}')
 					continue
 
 			if args.show_gui and marker_detected:
