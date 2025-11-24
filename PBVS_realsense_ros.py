@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# pip install --upgrade opencv-python
+# pip3 install pyrealsense2
 """
 Position-Based Visual Servo with RealSense depth camera and ROS publishing
 This script extends PBVS_realsense.py to publish marker pose data to ROS topics
@@ -38,9 +40,10 @@ parser.add_argument('--depth_only', action='store_true', help='Use depth-only po
 parser.add_argument('--show_gui', action='store_true', help='Show GUI information overlay')
 parser.add_argument('--show_charts', action='store_true', help='Show real-time pose charts')
 parser.add_argument('--topic_name', default='/aruco_pose', help='ROS topic name for pose publishing')
-parser.add_argument('--frame_id', default='camera_optical_frame', help='Frame ID for published poses')
+parser.add_argument('--frame_id', default='camera_frame', help='Frame ID for published poses')
 parser.add_argument('--marker_size', type=float, default=21.5, help='ArUco marker size in mm')
 parser.add_argument('--publish_rate', type=float, default=30.0, help='ROS publishing rate in Hz')
+parser.add_argument('--max_markers', type=int, default=2, help='Maximum number of markers to detect simultaneously')
 
 args = parser.parse_args()
 
@@ -61,8 +64,12 @@ class RealSenseCamera:
         self.config = rs.config()
         
         # Configure streams with lower frame rate for stability
-        self.config.enable_stream(rs.stream.color, width, height, rs.format.bgr8, fps)
-        self.config.enable_stream(rs.stream.depth, width, height, rs.format.z16, fps)
+        self.config.enable_stream(
+            rs.stream.color, width, height, rs.format.bgr8, fps
+        )
+        self.config.enable_stream(
+            rs.stream.depth, width, height, rs.format.z16, fps
+        )
         
         # Start streaming with longer timeout
         profile = self.pipeline.start(self.config)
@@ -73,7 +80,9 @@ class RealSenseCamera:
         
         # Get intrinsics
         color_stream = profile.get_stream(rs.stream.color)
-        self.color_intrinsics = color_stream.as_video_stream_profile().get_intrinsics()
+        self.color_intrinsics = (
+            color_stream.as_video_stream_profile().get_intrinsics()
+        )
         
         # Create align object to align depth to color
         self.align = rs.align(rs.stream.color)
@@ -114,7 +123,10 @@ class RealSenseCamera:
             
         # Convert pixel to 3D point using camera intrinsics
         point_3d = rs.rs2_deproject_pixel_to_point(
-            self.color_intrinsics, [pixel_x, pixel_y], depth_value * self.depth_scale)
+            self.color_intrinsics,
+            [pixel_x, pixel_y],
+            depth_value * self.depth_scale
+        )
         
         return np.array(point_3d)
     
@@ -146,13 +158,25 @@ class ArUcoPosePublisher:
         
         # Initialize ROS publishers
         self.pose_pub = rospy.Publisher(topic_name, PoseStamped, queue_size=10)
-        self.transform_pub = rospy.Publisher(topic_name + '_transform', TransformStamped, queue_size=10)
-        self.fiducial_pub = rospy.Publisher('/fiducial_transforms', FiducialTransformArray, queue_size=10)
+        self.transform_pub = rospy.Publisher(
+            topic_name + '_transform', TransformStamped, queue_size=10
+        )
+        self.fiducial_pub = rospy.Publisher(
+            '/fiducial_transforms', FiducialTransformArray, queue_size=10
+        )
         
         rospy.loginfo(f"ArUco pose publisher initialized - topic: {topic_name}, frame: {frame_id}")
     
-    def publish_pose(self, tvec, rvec, marker_id=0, image_error=0.0, object_error=0.0, marker_area=0.0):
-        """Publish marker pose in multiple ROS message formats"""
+    def publish_pose(
+        self,
+        tvec,
+        rvec,
+        marker_id=0,
+        image_error=0.0,
+        object_error=0.0,
+        marker_area=0.0
+    ):
+        """Publish single marker pose in multiple ROS message formats"""
         
         # Create timestamp
         stamp = rospy.Time.now()
@@ -166,7 +190,7 @@ class ArUcoPosePublisher:
         T[:3, :3] = R
         quat = quaternion_from_matrix(T)
         
-        # 1. Publish PoseStamped
+        # 1. Publish PoseStamped (only for the first marker for backward compatibility)
         pose_stamped = PoseStamped()
         pose_stamped.header.stamp = stamp
         pose_stamped.header.frame_id = self.frame_id
@@ -193,27 +217,59 @@ class ArUcoPosePublisher:
         transform_stamped.transform.rotation.w = quat[3]
         self.transform_pub.publish(transform_stamped)
         
-        # 3. Publish FiducialTransformArray (compatible with existing fiducial packages)
+    def publish_multiple_poses(self, marker_data_list):
+        """Publish multiple marker poses in FiducialTransformArray format
+        
+        Args:
+            marker_data_list: List of dictionaries containing marker data:
+                {'tvec': translation_vector, 'rvec': rotation_vector, 'marker_id': int,
+                 'image_error': float, 'object_error': float, 'marker_area': float}
+        """
+        if not marker_data_list:
+            return
+            
+        # Create timestamp
+        stamp = rospy.Time.now()
+        
+        # Create FiducialTransformArray for all markers
         fiducial_array = FiducialTransformArray()
         fiducial_array.header.stamp = stamp
         fiducial_array.header.frame_id = self.frame_id
         fiducial_array.image_seq = 0  # Could be incremented if needed
         
-        fiducial_transform = FiducialTransform()
-        fiducial_transform.fiducial_id = marker_id
-        fiducial_transform.transform.translation.x = tvec[0] / 1000.0
-        fiducial_transform.transform.translation.y = tvec[1] / 1000.0
-        fiducial_transform.transform.translation.z = tvec[2] / 1000.0
-        fiducial_transform.transform.rotation.x = quat[0]
-        fiducial_transform.transform.rotation.y = quat[1]
-        fiducial_transform.transform.rotation.z = quat[2]
-        fiducial_transform.transform.rotation.w = quat[3]
-        fiducial_transform.image_error = image_error
-        fiducial_transform.object_error = object_error
-        fiducial_transform.fiducial_area = marker_area
-        fiducial_transform.marker_ids = [marker_id]
+        from tf.transformations import quaternion_from_matrix
         
-        fiducial_array.transforms = [fiducial_transform]
+        for marker_data in marker_data_list:
+            tvec = marker_data['tvec']
+            rvec = marker_data['rvec']
+            marker_id = marker_data['marker_id']
+            image_error = marker_data.get('image_error', 0.0)
+            object_error = marker_data.get('object_error', 0.0)
+            marker_area = marker_data.get('marker_area', 0.0)
+            
+            # Convert rotation vector to quaternion
+            R, _ = cv2.Rodrigues(rvec)
+            T = np.eye(4)
+            T[:3, :3] = R
+            quat = quaternion_from_matrix(T)
+            
+            # Create fiducial transform
+            fiducial_transform = FiducialTransform()
+            fiducial_transform.fiducial_id = marker_id
+            fiducial_transform.transform.translation.x = tvec[0] / 1000.0
+            fiducial_transform.transform.translation.y = tvec[1] / 1000.0
+            fiducial_transform.transform.translation.z = tvec[2] / 1000.0
+            fiducial_transform.transform.rotation.x = quat[0]
+            fiducial_transform.transform.rotation.y = quat[1]
+            fiducial_transform.transform.rotation.z = quat[2]
+            fiducial_transform.transform.rotation.w = quat[3]
+            fiducial_transform.image_error = image_error
+            fiducial_transform.object_error = object_error
+            fiducial_transform.fiducial_area = marker_area
+            fiducial_transform.marker_ids = [marker_id]
+            
+            fiducial_array.transforms.append(fiducial_transform)
+        
         self.fiducial_pub.publish(fiducial_array)
 
 def get_marker_3d_position_from_depth(corners, depth_image, rs_camera):
@@ -234,10 +290,14 @@ def get_marker_3d_position_from_depth(corners, depth_image, rs_camera):
     
     return None
 
-def enhance_pose_with_depth(rvec, tvec, corners, depth_image, rs_camera, marker_size):
+def enhance_pose_with_depth(
+    rvec, tvec, corners, depth_image, rs_camera, marker_size
+):
     """Enhance pose estimation by incorporating depth information"""
     # Get 3D position from depth
-    depth_position = get_marker_3d_position_from_depth(corners, depth_image, rs_camera)
+    depth_position = get_marker_3d_position_from_depth(
+        corners, depth_image, rs_camera
+    )
     
     if depth_position is not None:
         # Convert from meters to millimeters to match marker size units
@@ -352,7 +412,9 @@ def main():
             if args.use_realsense:
                 frame, depth_image = rs_camera.get_frames(timeout_ms=2000)
                 if frame is None or depth_image is None:
-                    rospy.logwarn("Failed to read frames from RealSense, skipping...")
+                    rospy.logwarn(
+                        "Failed to read frames from RealSense, skipping..."
+                    )
                     continue
                 ret = True
             else:
@@ -369,131 +431,182 @@ def main():
 
             try:
                 if use_new_api:
-                    corners, ids, rejected = aruco_detector.detectMarkers(frame_gray)
+                    corners, ids, rejected = aruco_detector.detectMarkers(
+                        frame_gray
+                    )
                 else:
-                    corners, ids, rejected = aruco.detectMarkers(frame_gray, ARUCO_DICT, parameters=detector_params)
+                    corners, ids, rejected = aruco.detectMarkers(
+                        frame_gray, ARUCO_DICT, parameters=detector_params
+                    )
             except Exception as e:
                 rospy.logwarn(f"Error in ArUco detection: {e}")
                 continue
             
             # Verify at least one ArUco marker was detected
+            marker_data_list = []  # Store data for all detected markers
+            
             if len(corners) > 0 and ids is not None:
                 aruco.drawDetectedMarkers(frame, corners)
-
-                # Process the first detected marker
-                marker_corners = corners[0][0]  # Get the 4 corners of the first marker
-                marker_id = int(ids[0][0]) if ids is not None else 0
                 
-                # Center point between the 4 corners
-                aruco_center = np.asarray((
-                    int((marker_corners[0][0] + marker_corners[2][0]) / 2),
-                    int((marker_corners[0][1] + marker_corners[2][1]) / 2)
-                ))
+                # Process up to max_markers detected markers
+                num_markers_to_process = min(len(corners), args.max_markers)
+                rospy.loginfo(f"Processing {num_markers_to_process} marker(s) out of {len(corners)} detected")
+                
+                for marker_idx in range(num_markers_to_process):
+                    marker_corners = corners[marker_idx][0]  # Get the 4 corners of the marker
+                    marker_id = int(ids[marker_idx][0]) if ids is not None else marker_idx
+                    
+                    # Center point between the 4 corners
+                    aruco_center = np.asarray((
+                        int((marker_corners[0][0] + marker_corners[2][0]) / 2),
+                        int((marker_corners[0][1] + marker_corners[2][1]) / 2)
+                    ))
 
-                # Draw axis and corners of the markers
-                marker_pose_found = False
-                try:
-                    if args.use_realsense and args.depth_only:
-                        # Use depth-only position estimation
-                        depth_position = get_marker_3d_position_from_depth(
-                            [corners[0]], depth_image, rs_camera)
-                        
-                        if depth_position is not None:
-                            # Convert to mm and create tvec
-                            realworld_tvec = depth_position * 1000  # Convert to mm
+                    # Draw axis and corners of the markers
+                    marker_pose_found = False
+                    realworld_tvec = None
+                    rvec = None
+                    
+                    try:
+                        if args.use_realsense and args.depth_only:
+                            # Use depth-only position estimation
+                            depth_position = get_marker_3d_position_from_depth(
+                                [corners[marker_idx]], depth_image, rs_camera)
                             
-                            # For depth-only mode, we can't easily get rotation
-                            # So we'll use a default or try to estimate from marker orientation
-                            rvec = np.array([0.0, 0.0, 0.0])
-                            tvec = realworld_tvec.copy()
-                            
-                            # Simple rotation estimation (this is approximate)
-                            R = np.eye(3)
-                            pitch, roll, yaw = 0.0, 0.0, 0.0
-                            marker_pose_found = True
+                            if depth_position is not None:
+                                # Convert to mm and create tvec
+                                realworld_tvec = depth_position * 1000  # Convert to mm
+                                
+                                # For depth-only mode, we can't easily get rotation
+                                # So we'll use a default or try to estimate from marker orientation
+                                rvec = np.array([0.0, 0.0, 0.0])
+                                tvec = realworld_tvec.copy()
+                                
+                                # Simple rotation estimation (this is approximate)
+                                R = np.eye(3)
+                                pitch, roll, yaw = 0.0, 0.0, 0.0
+                                marker_pose_found = True
+                            else:
+                                rospy.loginfo(f"Could not get depth position for marker {marker_id}")
                         else:
-                            rospy.loginfo("Could not get depth position")
-                    else:
-                        # Standard solvePnP approach (enhanced mode)
-                        # Use only the 4 corner points
-                        corner_obj_points = np.array([
-                            [-MARKER_SIZE/2, -MARKER_SIZE/2, 0],  # Top-left
-                            [MARKER_SIZE/2, -MARKER_SIZE/2, 0],   # Top-right  
-                            [MARKER_SIZE/2, MARKER_SIZE/2, 0],    # Bottom-right
-                            [-MARKER_SIZE/2, MARKER_SIZE/2, 0]    # Bottom-left
-                        ], dtype=np.float32)
+                            # Standard solvePnP approach (enhanced mode)
+                            # Use only the 4 corner points
+                            corner_obj_points = np.array([
+                                [-MARKER_SIZE/2, -MARKER_SIZE/2, 0],  # Top-left
+                                [MARKER_SIZE/2, -MARKER_SIZE/2, 0],   # Top-right  
+                                [MARKER_SIZE/2, MARKER_SIZE/2, 0],    # Bottom-right
+                                [-MARKER_SIZE/2, MARKER_SIZE/2, 0]    # Bottom-left
+                            ], dtype=np.float32)
+                            
+                            corner_img_points = marker_corners.astype(np.float32).reshape(-1, 1, 2)
+                            
+                            success, rvec, tvec = cv2.solvePnP(
+                                corner_obj_points, 
+                                corner_img_points, 
+                                K, 
+                                dist
+                            )
+                            if not success:
+                                rospy.loginfo(f"solvePnP failed for marker {marker_id}")
+                                continue
+                            
+                            # Enhance with depth information if available (ENHANCED MODE)
+                            if args.use_realsense and depth_image is not None:
+                                tvec = enhance_pose_with_depth(
+                                    rvec,
+                                    tvec,
+                                    [corners[marker_idx]],
+                                    depth_image,
+                                    rs_camera,
+                                    MARKER_SIZE,
+                                )
+                            
+                            # Draw center point
+                            cv2.circle(
+                                frame, tuple(aruco_center), 5, GREEN, -1
+                            )
+
+                            # Draw 3D axis
+                            img_pts, _ = cv2.projectPoints(
+                                axis, rvec, tvec, K, dist
+                            )
+                            # Use the center point as the starting point for the axis
+                            center_point_for_axis = aruco_center.reshape(1, -1)
+                            aruco_axis.draw_axis(
+                                frame, center_point_for_axis, img_pts
+                            )
+
+                            rvec_flipped = -rvec.ravel()
+                            tvec_flipped = -tvec.ravel()
+
+                            # Convert rvec to a rotation matrix, and then to Euler angles
+                            R, _ = cv2.Rodrigues(rvec_flipped)
+                            
+                            # From image plane to world coordinates
+                            realworld_tvec = np.dot(R, tvec_flipped)
+                            realworld_tvec[1], realworld_tvec[2] = -realworld_tvec[1], -realworld_tvec[2]
+                            
+                            # Conversion euler angles in radians, and then to degrees
+                            pitch, roll, yaw = rotm2euler.rotation_matrix_to_euler_angles(R)
+                            pitch, roll, yaw = math.degrees(pitch), math.degrees(roll), math.degrees(yaw)
+                            marker_pose_found = True
                         
-                        corner_img_points = marker_corners.astype(np.float32).reshape(-1, 1, 2)
+                    except Exception as e:
+                        rospy.logwarn(f'Error in pose estimation for marker {marker_id}: {e}')
+                        continue
+                    
+                    # Only process if we found a valid marker pose
+                    if marker_pose_found and realworld_tvec is not None and rvec is not None:
+                        # Calculate marker area for fiducial message
+                        marker_area = cv2.contourArea(marker_corners)
                         
-                        success, rvec, tvec = cv2.solvePnP(
-                            corner_obj_points, 
-                            corner_img_points, 
-                            K, 
-                            dist
-                        )
-                        if not success:
-                            rospy.loginfo("solvePnP failed")
-                            continue
+                        # Store marker data for batch publishing
+                        marker_data = {
+                            'tvec': realworld_tvec,
+                            'rvec': rvec,
+                            'marker_id': marker_id,
+                            'image_error': 0.0,  # Could calculate actual image error
+                            'object_error': 0.0,  # Could calculate actual object error
+                            'marker_area': marker_area
+                        }
+                        marker_data_list.append(marker_data)
                         
-                        # Enhance with depth information if available (ENHANCED MODE)
+                        # Publish individual marker for backward compatibility (only first marker)
+                        if marker_idx == 0:
+                            pose_publisher.publish_pose(
+                                realworld_tvec, 
+                                rvec, 
+                                marker_id=marker_id, 
+                                image_error=0.0,
+                                object_error=0.0,
+                                marker_area=marker_area
+                            )
+                        
+                        # Add depth information to display
                         if args.use_realsense and depth_image is not None:
-                            tvec = enhance_pose_with_depth(
-                                rvec, tvec, [corners[0]], depth_image, rs_camera, MARKER_SIZE)
+                            depth_at_center = depth_image[
+                                aruco_center[1], aruco_center[0]
+                            ] * rs_camera.depth_scale
+                            depth_text = f"Depth: {depth_at_center:.3f}m"
+                            cv2.putText(
+                                frame,
+                                depth_text,
+                                (aruco_center[0], aruco_center[1] - 20),
+                                cv2.FONT_HERSHEY_SIMPLEX,
+                                0.5,
+                                GREEN,
+                                2,
+                            )
                         
-                        # Draw center point
-                        cv2.circle(frame, tuple(aruco_center), 5, GREEN, -1)
-
-                        # Draw 3D axis
-                        img_pts, _ = cv2.projectPoints(axis, rvec, tvec, K, dist)
-                        # Use the center point as the starting point for the axis
-                        center_point_for_axis = aruco_center.reshape(1, -1)
-                        aruco_axis.draw_axis(frame, center_point_for_axis, img_pts)
-
-                        rvec_flipped = -rvec.ravel()
-                        tvec_flipped = -tvec.ravel()
-
-                        # Convert rvec to a rotation matrix, and then to Euler angles
-                        R, _ = cv2.Rodrigues(rvec_flipped)
-                        
-                        # From image plane to world coordinates
-                        realworld_tvec = np.dot(R, tvec_flipped)
-                        realworld_tvec[1], realworld_tvec[2] = -realworld_tvec[1], -realworld_tvec[2]
-                        
-                        # Conversion euler angles in radians, and then to degrees
-                        pitch, roll, yaw = rotm2euler.rotation_matrix_to_euler_angles(R)
-                        pitch, roll, yaw = math.degrees(pitch), math.degrees(roll), math.degrees(yaw)
-                        marker_pose_found = True
-                    
-                except Exception as e:
-                    rospy.logwarn(f'Error in pose estimation: {e}')
-                    continue
+                        # Add pose information to display - offset for multiple markers
+                        y_offset = 30 + (marker_idx * 25)
+                        pose_text = f"ID:{marker_id} X:{realworld_tvec[0]:.1f} Y:{realworld_tvec[1]:.1f} Z:{realworld_tvec[2]:.1f}"
+                        cv2.putText(frame, pose_text, (10, y_offset), 
+                                   cv2.FONT_HERSHEY_SIMPLEX, 0.6, GREEN, 2)
                 
-                # Only process if we found a valid marker pose
-                if marker_pose_found:
-                    # Calculate marker area for fiducial message
-                    marker_area = cv2.contourArea(marker_corners)
-                    
-                    # Publish ROS messages
-                    pose_publisher.publish_pose(
-                        realworld_tvec, 
-                        rvec, 
-                        marker_id=marker_id, 
-                        image_error=0.0,  # Could calculate actual image error
-                        object_error=0.0,  # Could calculate actual object error
-                        marker_area=marker_area
-                    )
-                    
-                    # Add depth information to display
-                    if args.use_realsense and depth_image is not None:
-                        depth_at_center = depth_image[aruco_center[1], aruco_center[0]] * rs_camera.depth_scale
-                        depth_text = f"Depth: {depth_at_center:.3f}m"
-                        cv2.putText(frame, depth_text, (aruco_center[0], aruco_center[1] - 20), 
-                                   cv2.FONT_HERSHEY_SIMPLEX, 0.5, GREEN, 2)
-                    
-                    # Add pose information to display
-                    pose_text = f"ID:{marker_id} X:{realworld_tvec[0]:.1f} Y:{realworld_tvec[1]:.1f} Z:{realworld_tvec[2]:.1f}"
-                    cv2.putText(frame, pose_text, (10, 30), 
-                               cv2.FONT_HERSHEY_SIMPLEX, 0.6, GREEN, 2)
+                # Publish all detected markers in a single FiducialTransformArray message
+                if marker_data_list:
+                    pose_publisher.publish_multiple_poses(marker_data_list)
 
             # Show the frame
             cv2.imshow('ArUco Pose Detection with ROS Publishing', frame)

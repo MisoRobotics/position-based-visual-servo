@@ -8,7 +8,7 @@
   <arg name="show_gui" default="false" doc="Show GUI information overlay"/>
   <arg name="show_charts" default="false" doc="Show real-time pose charts"/>
   <arg name="topic_name" default="/aruco_pose" doc="ROS topic name for pose publishing"/>
-  <arg name="frame_id" default="camera_optical_frame" doc="Frame ID for published poses"/>
+  <arg name="frame_id" default="camera_frame" doc="Frame ID for published poses"/>
   <arg name="marker_size" default="50.0" doc="ArUco marker size in mm"/>
   <arg name="publish_rate" default="30.0" doc="ROS publishing rate in Hz"/>
   
