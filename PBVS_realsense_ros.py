@@ -44,8 +44,23 @@ parser.add_argument('--frame_id', default='camera_frame', help='Frame ID for pub
 parser.add_argument('--marker_size', type=float, default=21.5, help='ArUco marker size in mm')
 parser.add_argument('--publish_rate', type=float, default=30.0, help='ROS publishing rate in Hz')
 parser.add_argument('--max_markers', type=int, default=2, help='Maximum number of markers to detect simultaneously')
+parser.add_argument('--blacklist_regions', type=str, default='', 
+                   help='Blacklist regions to mask out (format: "x1,y1,x2,y2;x1,y1,x2,y2" for multiple rectangles)')
 
 args = parser.parse_args()
+
+# Parse blacklist regions
+blacklist_regions = []
+if args.blacklist_regions:
+    try:
+        for region_str in args.blacklist_regions.split(';'):
+            if region_str.strip():
+                coords = [int(x.strip()) for x in region_str.split(',')]
+                if len(coords) == 4:
+                    blacklist_regions.append(tuple(coords))
+                    print(f"[INFO]: Blacklist region added: ({coords[0]}, {coords[1]}) to ({coords[2]}, {coords[3]})")
+    except Exception as e:
+        print(f"[ERROR]: Failed to parse blacklist regions: {e}")
 
 # Constants
 MARKER_SIZE = args.marker_size
@@ -272,6 +287,36 @@ class ArUcoPosePublisher:
         
         self.fiducial_pub.publish(fiducial_array)
 
+def apply_blacklist_mask(frame, blacklist_regions):
+    """Apply blacklist mask to frame by setting regions to black
+    
+    Args:
+        frame: Input image
+        blacklist_regions: List of (x1, y1, x2, y2) tuples defining rectangles to mask
+        
+    Returns:
+        Masked frame
+    """
+    if not blacklist_regions:
+        return frame
+    
+    masked_frame = frame.copy()
+    for x1, y1, x2, y2 in blacklist_regions:
+        # Ensure coordinates are within frame bounds
+        h, w = masked_frame.shape[:2]
+        x1 = max(0, min(x1, w))
+        x2 = max(0, min(x2, w))
+        y1 = max(0, min(y1, h))
+        y2 = max(0, min(y2, h))
+        
+        # Set region to black (0)
+        if len(masked_frame.shape) == 3:  # Color image
+            masked_frame[y1:y2, x1:x2] = [0, 0, 0]
+        else:  # Grayscale
+            masked_frame[y1:y2, x1:x2] = 0
+            
+    return masked_frame
+
 def get_marker_3d_position_from_depth(corners, depth_image, rs_camera):
     """Get 3D position of marker center using depth information"""
     # Calculate marker center from corners
@@ -428,6 +473,15 @@ def main():
 
             # Convert image to gray scale
             frame_gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+            
+            # Apply blacklist mask to remove false detection regions
+            frame_gray = apply_blacklist_mask(frame_gray, blacklist_regions)
+            
+            # Optionally draw blacklist regions on display frame for visualization
+            if args.show_gui and blacklist_regions:
+                for x1, y1, x2, y2 in blacklist_regions:
+                    cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 255), 2)  # Red rectangle
+                    cv2.putText(frame, "MASKED", (x1+5, y1+20), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 0, 255), 1)
 
             try:
                 if use_new_api:

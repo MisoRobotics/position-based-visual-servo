@@ -17,7 +17,7 @@ import tf2_geometry_msgs
 from geometry_msgs.msg import PoseStamped, TransformStamped, Vector3
 from fiducial_msgs.msg import FiducialTransformArray
 from std_msgs.msg import String, Float64, Header
-from tf.transformations import quaternion_from_euler, euler_from_quaternion, quaternion_matrix, quaternion_from_matrix
+from tf.transformations import quaternion_from_euler, euler_from_quaternion, quaternion_matrix, quaternion_from_matrix, quaternion_multiply
 import argparse
 import os
 import sys
@@ -36,11 +36,14 @@ except ImportError as e:
 class DiamondPoseEstimator:
     """Estimates diamond pose based on front and back marker observations"""
     
-    def __init__(self, diamond_frame_id='diamond', camera_frame_id='camera_frame', base_frame_id='base_link', pose_history_duration=5.0):
+    def __init__(self, diamond_frame_id='diamond', camera_frame_id='camera_frame', base_frame_id='base_link', pose_history_duration=5.0, use_median=False, back_markers_only=False, back_marker_weight=3.0):
         self.diamond_frame_id = diamond_frame_id
         self.camera_frame_id = camera_frame_id
         self.base_frame_id = base_frame_id
         self.pose_history_duration = pose_history_duration  # seconds
+        self.use_median = use_median  # Use median instead of mean for averaging
+        self.back_markers_only = back_markers_only  # Use only back markers
+        self.back_marker_weight = back_marker_weight  # Weight multiplier for back markers (default 3x)
         
         # TF2 setup for coordinate transformations
         self.tf_buffer = tf2_ros.Buffer()
@@ -347,27 +350,34 @@ class DiamondPoseEstimator:
     def calculate_and_publish_diamond_pose(self, header):
         """Calculate diamond pose from available marker observations within the time window"""
         current_time = header.stamp if header.stamp != rospy.Time(0) else rospy.Time.now()
-        diamond_poses = []
+        diamond_poses = []  # List of (transform_matrix, weight, marker_type)
         
-        # Calculate diamond pose from recent front marker observations
-        for marker_id, pose_history in self.front_marker_poses.items():
-            # Filter poses to only include recent ones
-            recent_poses = [entry for entry in pose_history 
-                          if (current_time - entry['timestamp']).to_sec() <= self.pose_history_duration]
-            
-            for pose_entry in recent_poses:
-                try:
-                    # Get camera to marker transform
-                    camera_to_marker = self._pose_to_matrix(pose_entry['pose'].pose)
-                    
-                    # Calculate camera to diamond transform
-                    camera_to_diamond = camera_to_marker @ self.front_to_diamond
-                    
-                    diamond_poses.append(camera_to_diamond)
-                    rospy.logdebug(f"Used front marker {marker_id} pose from {(current_time - pose_entry['timestamp']).to_sec():.2f}s ago")
-                    
-                except Exception as e:
-                    rospy.logwarn(f"Error calculating diamond pose from front marker {marker_id}: {e}")
+        # Calculate diamond pose from recent front marker observations (if not back_markers_only)
+        if not self.back_markers_only:
+            for marker_id, pose_history in self.front_marker_poses.items():
+                # Filter poses to only include recent ones
+                recent_poses = [entry for entry in pose_history 
+                              if (current_time - entry['timestamp']).to_sec() <= self.pose_history_duration]
+                
+                for pose_entry in recent_poses:
+                    try:
+                        # Get camera to marker transform
+                        camera_to_marker = self._pose_to_matrix(pose_entry['pose'].pose)
+                        
+                        # Calculate camera to diamond transform
+                        camera_to_diamond = camera_to_marker @ self.front_to_diamond
+                        
+                        # Log individual marker contribution
+                        marker_pos = camera_to_marker[0:3, 3]
+                        diamond_pos = camera_to_diamond[0:3, 3]
+                        rospy.loginfo(f"Front marker {marker_id}: marker_pos=[{marker_pos[0]:.3f}, {marker_pos[1]:.3f}, {marker_pos[2]:.3f}] "
+                                     f"-> diamond_pos=[{diamond_pos[0]:.3f}, {diamond_pos[1]:.3f}, {diamond_pos[2]:.3f}]")
+                        
+                        diamond_poses.append((camera_to_diamond, 1.0, 'front'))
+                        rospy.logdebug(f"Used front marker {marker_id} pose from {(current_time - pose_entry['timestamp']).to_sec():.2f}s ago")
+                        
+                    except Exception as e:
+                        rospy.logwarn(f"Error calculating diamond pose from front marker {marker_id}: {e}")
         
         # Calculate diamond pose from recent back marker observations
         for marker_id, pose_history in self.back_marker_poses.items():
@@ -383,7 +393,13 @@ class DiamondPoseEstimator:
                     # Calculate camera to diamond transform
                     camera_to_diamond = camera_to_marker @ self.back_to_diamond
                     
-                    diamond_poses.append(camera_to_diamond)
+                    # Log individual marker contribution
+                    marker_pos = camera_to_marker[0:3, 3]
+                    diamond_pos = camera_to_diamond[0:3, 3]
+                    rospy.loginfo(f"Back marker {marker_id}: marker_pos=[{marker_pos[0]:.3f}, {marker_pos[1]:.3f}, {marker_pos[2]:.3f}] "
+                                 f"-> diamond_pos=[{diamond_pos[0]:.3f}, {diamond_pos[1]:.3f}, {diamond_pos[2]:.3f}]")
+                    
+                    diamond_poses.append((camera_to_diamond, self.back_marker_weight, 'back'))
                     rospy.logdebug(f"Used back marker {marker_id} pose from {(current_time - pose_entry['timestamp']).to_sec():.2f}s ago")
                     
                 except Exception as e:
@@ -396,10 +412,37 @@ class DiamondPoseEstimator:
         # Average all available diamond pose estimates
         avg_diamond_pose = self._average_poses(diamond_poses)
         
+        # Log the averaging result
+        avg_pos = avg_diamond_pose[0:3, 3]
+        all_positions = np.array([item[0][0:3, 3] for item in diamond_poses])  # Extract matrix from tuple
+        std_dev = np.std(all_positions, axis=0)
+        rospy.loginfo(f"Averaged {len(diamond_poses)} estimates -> diamond_pos=[{avg_pos[0]:.3f}, {avg_pos[1]:.3f}, {avg_pos[2]:.3f}] "
+                     f"std=[{std_dev[0]:.3f}, {std_dev[1]:.3f}, {std_dev[2]:.3f}]")
+        
         # Convert to PoseStamped
         diamond_pose_stamped = self._matrix_to_pose(avg_diamond_pose)
         diamond_pose_stamped.header = header
         diamond_pose_stamped.header.frame_id = self.camera_frame_id
+        
+        # WORKAROUND: Correct for camera_frame coordinate system issues
+        # The camera_frame has rpy="${pi} 0 0" which affects the pose
+        # Invert Z position to correct the depth reading
+        diamond_pose_stamped.pose.position.z = -diamond_pose_stamped.pose.position.z
+        
+        # Also need to adjust orientation to account for the 180° X rotation in camera_frame
+        # This rotation flips the coordinate frame, so we need to apply a corrective rotation
+        # Create a 180° rotation around X-axis quaternion
+        q_flip_x = quaternion_from_euler(np.pi, 0, 0)
+        # Apply the correction to the orientation
+        orig_quat = [diamond_pose_stamped.pose.orientation.x,
+                     diamond_pose_stamped.pose.orientation.y,
+                     diamond_pose_stamped.pose.orientation.z,
+                     diamond_pose_stamped.pose.orientation.w]
+        corrected_quat = quaternion_multiply(q_flip_x, orig_quat)
+        diamond_pose_stamped.pose.orientation.x = corrected_quat[0]
+        diamond_pose_stamped.pose.orientation.y = corrected_quat[1]
+        diamond_pose_stamped.pose.orientation.z = corrected_quat[2]
+        diamond_pose_stamped.pose.orientation.w = corrected_quat[3]
         
         # Publish PoseStamped (camera frame)
         self.diamond_pose_pub.publish(diamond_pose_stamped)
@@ -471,22 +514,74 @@ class DiamondPoseEstimator:
             if not self.back_marker_poses[marker_id]:
                 del self.back_marker_poses[marker_id]
     
-    def _average_poses(self, pose_matrices):
-        """Average multiple 4x4 pose matrices"""
-        if len(pose_matrices) == 1:
-            return pose_matrices[0]
+    def _average_poses(self, pose_data):
+        """Average multiple 4x4 pose matrices with weighted averaging and outlier rejection
         
-        # Average translations
-        avg_translation = np.mean([T[0:3, 3] for T in pose_matrices], axis=0)
+        Args:
+            pose_data: List of (transform_matrix, weight, marker_type) tuples
+        """
+        if len(pose_data) == 1:
+            return pose_data[0][0]  # Return just the transform matrix
         
-        # Average rotations using quaternion averaging
+        # Extract matrices, weights, and types
+        pose_matrices = [item[0] for item in pose_data]
+        weights = np.array([item[1] for item in pose_data])
+        marker_types = [item[2] for item in pose_data]
+        
+        # Extract all translations
+        translations = np.array([T[0:3, 3] for T in pose_matrices])
+        
+        # Use median for outlier rejection
+        if len(translations) >= 3:
+            median_trans = np.median(translations, axis=0)
+            distances = np.linalg.norm(translations - median_trans, axis=1)
+            median_distance = np.median(distances)
+            
+            # Keep only poses within 2x the median distance (adaptive threshold)
+            # Use at least 5cm threshold to avoid being too aggressive
+            threshold = max(median_distance * 2.0, 0.05)
+            valid_indices = distances < threshold
+            
+            num_rejected = len(translations) - np.sum(valid_indices)
+            if num_rejected > 0:
+                rospy.loginfo(f"Outlier rejection: rejected {num_rejected}/{len(translations)} poses (threshold={threshold:.3f}m)")
+            
+            if np.sum(valid_indices) > 0:
+                pose_matrices = [pose_matrices[i] for i in range(len(pose_matrices)) if valid_indices[i]]
+                weights = weights[valid_indices]
+                marker_types = [marker_types[i] for i in range(len(marker_types)) if valid_indices[i]]
+            else:
+                rospy.logwarn("All poses rejected as outliers, using all poses")
+        
+        # Count front vs back markers after outlier rejection
+        num_front = sum(1 for t in marker_types if t == 'front')
+        num_back = sum(1 for t in marker_types if t == 'back')
+        total_weight = np.sum(weights)
+        rospy.loginfo(f"Averaging: {num_front} front (weight=1.0 each) + {num_back} back (weight={self.back_marker_weight} each), total_weight={total_weight:.1f}")
+        
+        # Average translations (use median if enabled for better outlier resistance)
+        if self.use_median:
+            # For median, ignore weights (median is not weight-compatible)
+            avg_translation = np.median([T[0:3, 3] for T in pose_matrices], axis=0)
+        else:
+            # Weighted average
+            weighted_translations = np.array([T[0:3, 3] * weights[i] for i, T in enumerate(pose_matrices)])
+            avg_translation = np.sum(weighted_translations, axis=0) / total_weight
+        
+        # Average rotations using weighted quaternion averaging
         quaternions = []
         for T in pose_matrices:
             quat = quaternion_from_matrix(T)
             quaternions.append(quat)
         
-        # Simple quaternion averaging (could be improved with better averaging)
-        avg_quat = np.mean(quaternions, axis=0)
+        # Weighted quaternion averaging
+        if self.use_median:
+            # For median, use simple mean
+            avg_quat = np.mean(quaternions, axis=0)
+        else:
+            # Apply weights to each quaternion
+            weighted_quats = np.array([quaternions[i] * weights[i] for i in range(len(quaternions))])
+            avg_quat = np.sum(weighted_quats, axis=0) / total_weight
         avg_quat = avg_quat / np.linalg.norm(avg_quat)  # Normalize
         
         # Create averaged transformation matrix
@@ -615,6 +710,12 @@ def main():
                        help='Rate for cleaning up old poses (Hz)')
     parser.add_argument('--pose_history_duration', type=float, default=5.0,
                        help='Duration in seconds for pose history averaging')
+    parser.add_argument('--use_median', action='store_true',
+                       help='Use median instead of mean for averaging (more robust to outliers)')
+    parser.add_argument('--back_markers_only', action='store_true',
+                       help='Use only back markers (80s) for diamond pose estimation')
+    parser.add_argument('--back_marker_weight', type=float, default=3.0,
+                       help='Weight multiplier for back markers vs front markers (default 3.0)')
     
     args = parser.parse_args()
     
@@ -626,8 +727,13 @@ def main():
         diamond_frame_id=args.diamond_frame_id,
         camera_frame_id=args.camera_frame_id,
         base_frame_id=args.base_frame_id,
-        pose_history_duration=args.pose_history_duration
+        pose_history_duration=args.pose_history_duration,
+        use_median=args.use_median,
+        back_markers_only=args.back_markers_only,
+        back_marker_weight=args.back_marker_weight
     )
+    
+    rospy.loginfo(f"Back marker weight: {args.back_marker_weight}x (front markers=1.0x)")
     
     # Set up periodic cleanup
     cleanup_rate = rospy.Rate(args.cleanup_rate)
